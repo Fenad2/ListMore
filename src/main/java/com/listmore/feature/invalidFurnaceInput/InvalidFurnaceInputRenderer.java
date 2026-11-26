@@ -91,7 +91,9 @@ public final class InvalidFurnaceInputRenderer implements IRenderer {
         Minecraft client = Minecraft.getInstance();
         LocalPlayer player = client.player;
         ClientLevel level = client.level;
-        if (player == null || level == null || !ListMoreConfigs.Generic.INVALID_FURNACE_INPUT_HIGHLIGHTER.getBooleanValue()) {
+        if (player == null || level == null
+                || client.getSingleplayerServer() == null
+                ||!ListMoreConfigs.Generic.INVALID_FURNACE_INPUT_HIGHLIGHTER.getBooleanValue()) {
             clearResults();
             return;
         }
