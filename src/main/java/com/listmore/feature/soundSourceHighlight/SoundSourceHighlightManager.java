@@ -29,6 +29,7 @@ public final class SoundSourceHighlightManager implements SoundEventListener {
     private final Map<Integer, Long> highlightedEntityIds = new HashMap<>();
     private final Map<BlockPos, Long> highlightedBlockPositions = new HashMap<>();
     private ClientLevel trackedLevel;
+    private long lastPruneGameTime = Long.MIN_VALUE;
     private boolean soundListenerRegistered;
 
     private SoundSourceHighlightManager() {
@@ -78,7 +79,7 @@ public final class SoundSourceHighlightManager implements SoundEventListener {
                 && client.player.position().distanceToSqr(sound.getX(), sound.getY(), sound.getZ()) < 4.0D) {
             return;
         }
-        if (!prepare(client)) {
+        if (!ensureActive(client)) {
             return;
         }
         if (source != SoundSource.BLOCKS) {
@@ -150,7 +151,7 @@ public final class SoundSourceHighlightManager implements SoundEventListener {
         }
         Minecraft client = Minecraft.getInstance();
 
-        if (!prepare(client)) {
+        if (!ensureActive(client)) {
             return;
         }
         this.highlightedEntityIds.put(entity.getId(), expiration(client.level));
@@ -159,7 +160,7 @@ public final class SoundSourceHighlightManager implements SoundEventListener {
     public void onBlockEvent(BlockPos pos, Block block, int eventId) {
         Minecraft client = Minecraft.getInstance();
 
-        if (!prepare(client)) {
+        if (!ensureActive(client)) {
             return;
         }
         boolean isSoundEvent = block instanceof NoteBlock && eventId == 0
@@ -174,7 +175,7 @@ public final class SoundSourceHighlightManager implements SoundEventListener {
     public void onLevelEvent(int eventId, BlockPos pos) {
         Minecraft client = Minecraft.getInstance();
 
-        if (!prepare(client)) {
+        if (!ensureActive(client)) {
             return;
         }
         boolean isDispenserSound = eventId >= 1000 && eventId <= 1002;
@@ -191,12 +192,10 @@ public final class SoundSourceHighlightManager implements SoundEventListener {
             return false;
         }
         Minecraft client = Minecraft.getInstance();
-
-        if (!prepare(client)) {
+        if (!ensureActive(client)) {
             return false;
         }
         Long expiration = this.highlightedEntityIds.get(entity.getId());
-
         if (expiration == null) {
             return false;
         }
@@ -210,7 +209,7 @@ public final class SoundSourceHighlightManager implements SoundEventListener {
     public Set<BlockPos> getBlockPositions() {
         Minecraft client = Minecraft.getInstance();
 
-        if (!prepare(client)) {
+        if (!ensureActive(client)) {
             return Set.of();
         }
 
@@ -238,13 +237,15 @@ public final class SoundSourceHighlightManager implements SoundEventListener {
     }
 
     public void tick() {
-        prepare(Minecraft.getInstance());
+        ensureActive(Minecraft.getInstance());
     }
 
-    private boolean prepare(Minecraft client) {
+    private boolean ensureActive(Minecraft client) {
         if (!ListMoreConfigs.Generic.SOUND_SOURCE_HIGHLIGHT_ENABLED.getBooleanValue()
                 || client.player == null || client.level == null) {
-            clear();
+            if (this.trackedLevel != null) {
+                clear();
+            }
             return false;
         }
         if (this.trackedLevel != client.level) {
@@ -252,8 +253,11 @@ public final class SoundSourceHighlightManager implements SoundEventListener {
             this.trackedLevel = client.level;
         }
         long gameTime = client.level.getGameTime();
-        this.highlightedEntityIds.entrySet().removeIf(entry -> entry.getValue() <= gameTime);
-        this.highlightedBlockPositions.entrySet().removeIf(entry -> entry.getValue() <= gameTime);
+        if (gameTime != this.lastPruneGameTime) {
+            this.lastPruneGameTime = gameTime;
+            this.highlightedEntityIds.entrySet().removeIf(entry -> entry.getValue() <= gameTime);
+            this.highlightedBlockPositions.entrySet().removeIf(entry -> entry.getValue() <= gameTime);
+        }
         return true;
     }
 
@@ -265,5 +269,6 @@ public final class SoundSourceHighlightManager implements SoundEventListener {
         this.highlightedEntityIds.clear();
         this.highlightedBlockPositions.clear();
         this.trackedLevel = null;
+        this.lastPruneGameTime = Long.MIN_VALUE;
     }
 }

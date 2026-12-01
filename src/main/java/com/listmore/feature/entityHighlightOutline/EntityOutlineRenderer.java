@@ -3,9 +3,9 @@ package com.listmore.feature.entityHighlightOutline;
 import com.listmore.config.ListEntryToggleConfig;
 import com.listmore.config.ListMoreConfigs;
 import com.listmore.feature.soundSourceHighlight.SoundSourceHighlightManager;
+import com.listmore.utils.EntityIdUtils;
 
 import net.minecraft.client.Minecraft;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.entity.Entity;
 
 public final class EntityOutlineRenderer {
@@ -29,8 +29,9 @@ public final class EntityOutlineRenderer {
             return false;
         }
 
-        String entityId = String.valueOf(BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()));
-        return ListEntryToggleConfig.isEnabled(ListMoreConfigs.Generic.ENTITY_HIGHLIGHT_OUTLINE_LIST, entityId);
+        return ListEntryToggleConfig.isEnabledNormalized(
+                ListMoreConfigs.Generic.ENTITY_HIGHLIGHT_OUTLINE_LIST,
+                EntityIdUtils.normalizedId(entity.getType()));
     }
 
     public static int getOutlineColorRgb() {

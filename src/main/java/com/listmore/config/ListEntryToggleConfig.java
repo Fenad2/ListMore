@@ -31,6 +31,11 @@ public final class ListEntryToggleConfig {
         return states != null && states.isEnabled(entry);
     }
 
+    public static boolean isEnabledNormalized(IConfigStringList config, String normalizedEntry) {
+        EntryStates states = REGISTERED_LISTS.get(config);
+        return states != null && states.isEnabledNormalized(normalizedEntry);
+    }
+
     public static boolean getStateOrDefault(IConfigStringList config, String entry) {
         EntryStates states = REGISTERED_LISTS.get(config);
         return states != null && states.getStateOrDefault(entry);
@@ -78,6 +83,10 @@ public final class ListEntryToggleConfig {
 
         private boolean isEnabled(String entry) {
             return Boolean.TRUE.equals(values.get(normalize(entry)));
+        }
+
+        private boolean isEnabledNormalized(String normalizedEntry) {
+            return Boolean.TRUE.equals(values.get(normalizedEntry));
         }
 
         private boolean getStateOrDefault(String entry) {
