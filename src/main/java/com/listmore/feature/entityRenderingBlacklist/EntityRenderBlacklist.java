@@ -7,10 +7,10 @@ import java.util.Set;
 
 import com.listmore.config.ListEntryToggleConfig;
 import com.listmore.config.ListMoreConfigs;
+import com.listmore.utils.EntityIdUtils;
 import com.listmore.utils.WorldRenderUtils;
 
 import net.minecraft.client.Minecraft;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
 
@@ -26,9 +26,9 @@ public final class EntityRenderBlacklist {
             return false;
         }
 
-        String entityId = String.valueOf(BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()));
+        String entityId = EntityIdUtils.normalizedId(entity.getType());
         if (!blockedEntityIds.contains(entityId)
-                || !ListEntryToggleConfig.isEnabled(ListMoreConfigs.Generic.ENTITY_RENDERING_BLACKLIST_LIST, entityId)) {
+                || !ListEntryToggleConfig.isEnabledNormalized(ListMoreConfigs.Generic.ENTITY_RENDERING_BLACKLIST_LIST, entityId)) {
             return false;
         }
 
@@ -68,19 +68,7 @@ public final class EntityRenderBlacklist {
         if (entry == null) {
             return null;
         }
-
-        String entityIdText = entry.trim().toLowerCase(Locale.ROOT);
-        if (entityIdText.isEmpty()) {
-            return null;
-        }
-
-        for (var entityType : BuiltInRegistries.ENTITY_TYPE) {
-            String entityId = String.valueOf(BuiltInRegistries.ENTITY_TYPE.getKey(entityType));
-            if (entityIdText.equals(entityId)) {
-                return entityId;
-            }
-        }
-
-        return null;
+        String entityId = entry.trim().toLowerCase(Locale.ROOT);
+        return entityId.isEmpty() ? null : entityId;
     }
 }
