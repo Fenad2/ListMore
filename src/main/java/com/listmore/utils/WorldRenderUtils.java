@@ -1,5 +1,7 @@
 package com.listmore.utils;
 
+import java.util.function.Consumer;
+
 import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.MeshData;
 
@@ -33,9 +35,7 @@ public final class WorldRenderUtils {
     // id渲染资源标识、positions要绘制的方块世界坐标、cameraPosition当前相机世界坐标、inset方块边界内缩量、fillColor填充颜色
     public static void drawBlockFills(String id, Iterable<BlockPos> positions, Vec3 cameraPosition,
                                       float inset, Color4f fillColor) {
-        RenderContext context = createFillContext(id);
-        try {
-            BufferBuilder builder = context.getBuilder();
+        drawBatch(createFillContext(id), builder -> {
             for (BlockPos position : positions) {
                 float minX = (float) (position.getX() + inset - cameraPosition.x);
                 float minY = (float) (position.getY() + inset - cameraPosition.y);
@@ -46,19 +46,14 @@ public final class WorldRenderUtils {
 
                 RenderUtils.drawBoxAllSidesBatchedQuads(minX, minY, minZ, maxX, maxY, maxZ, fillColor, builder);
             }
-            draw(context, builder.build());
-        } finally {
-            closeQuietly(context);
-        }
+        });
     }
 
     // 批量绘制完整方块的逐方块描边
     // id渲染资源标识、positions要绘制的方块世界坐标、cameraPosition当前相机世界坐标、inset方块边界内缩量、outlineColor描边颜色
     public static void drawBlockOutlines(String id, Iterable<BlockPos> positions, Vec3 cameraPosition,
                                          float inset, Color4f outlineColor) {
-        RenderContext context = createOutlineContext(id);
-        try {
-            BufferBuilder builder = context.getBuilder();
+        drawBatch(createOutlineContext(id), builder -> {
             for (BlockPos position : positions) {
                 float minX = (float) (position.getX() + inset - cameraPosition.x);
                 float minY = (float) (position.getY() + inset - cameraPosition.y);
@@ -69,10 +64,7 @@ public final class WorldRenderUtils {
 
                 drawBoxOutline(minX, minY, minZ, maxX, maxY, maxZ, outlineColor, builder);
             }
-            draw(context, builder.build());
-        } finally {
-            closeQuietly(context);
-        }
+        });
     }
 
     // 批量绘制完整方块的半透明填充和描边
@@ -86,22 +78,15 @@ public final class WorldRenderUtils {
     // 绘制一个只有描边的立方体
     // id渲染资源标识、center相对于当前相机的立方体中心坐标、halfSize立方体半边长、color描边颜色
     public static void drawOutlinedBox(String id, Vec3 center, float halfSize, Color4f color) {
-        RenderContext context = createOutlineContext(id);
-        try {
-            BufferBuilder builder = context.getBuilder();
-            drawBoxOutline(
-                    (float) (center.x - halfSize), (float) (center.y - halfSize), (float) (center.z - halfSize),
-                    (float) (center.x + halfSize), (float) (center.y + halfSize), (float) (center.z + halfSize),
-                    color, builder
-            );
-            draw(context, builder.build());
-        } finally {
-            closeQuietly(context);
-        }
+        drawBatch(createOutlineContext(id), builder -> drawBoxOutline(
+                (float) (center.x - halfSize), (float) (center.y - halfSize), (float) (center.z - halfSize),
+                (float) (center.x + halfSize), (float) (center.y + halfSize), (float) (center.z + halfSize),
+                color, builder
+        ));
     }
 
     // 创建填充渲染上下文
-    public static RenderContext createFillContext(String id) {
+    static RenderContext createFillContext(String id) {
         return new RenderContext(
                 () -> id,
                 MaLiLibPipelines.POSITION_COLOR_MASA_NO_DEPTH_NO_CULL
@@ -112,7 +97,7 @@ public final class WorldRenderUtils {
     }
 
     // 旧版本线宽由RenderContext设置，新版本在线段绘制调用中指定
-    public static RenderContext createOutlineContext(String id) {
+    static RenderContext createOutlineContext(String id) {
         RenderContext context = new RenderContext(
                 () -> id,
                 MaLiLibPipelines.DEBUG_LINES_MASA_SIMPLE_NO_DEPTH_NO_CULL
@@ -136,21 +121,19 @@ public final class WorldRenderUtils {
                 , builder);
     }
 
-    public static void draw(RenderContext context, MeshData mesh) {
-        if (mesh == null) {
-            return;
-        }
-        try {
-            context.draw(mesh, false, true);
-        } finally {
-            mesh.close();
-        }
-    }
-
-    public static void closeQuietly(RenderContext context) {
-        try {
-            context.close();
-        } catch (Exception ignored) {
+    static void drawBatch(RenderContext context, Consumer<BufferBuilder> emitVertices) {
+        try (context) {
+            BufferBuilder builder = context.getBuilder();
+            emitVertices.accept(builder);
+            try (MeshData mesh = builder.build()) {
+                if (mesh != null) {
+                    context.draw(mesh, false, true);
+                }
+            }
+        } catch (RuntimeException exception) {
+            throw exception;
+        } catch (Exception exception) {
+            throw new IllegalStateException("Failed to close world render context", exception);
         }
     }
 }

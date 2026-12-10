@@ -2,7 +2,6 @@ package com.listmore.utils;
 
 import com.mojang.blaze3d.vertex.BufferBuilder;
 
-import fi.dy.masa.malilib.render.RenderContext;
 import fi.dy.masa.malilib.util.data.Color4f;
 
 import net.minecraft.world.phys.Vec3;
@@ -22,9 +21,7 @@ public final class BlockHighlightRenderUtils {
         if (geometry.faceCount() == 0 || color.a <= 0.0F) {
             return;
         }
-        RenderContext context = WorldRenderUtils.createFillContext(id);
-        try {
-            BufferBuilder builder = context.getBuilder();
+        WorldRenderUtils.drawBatch(WorldRenderUtils.createFillContext(id), builder -> {
             int[] faces = geometry.faces();
             int faceCount = geometry.faceCount();
 
@@ -45,10 +42,7 @@ public final class BlockHighlightRenderUtils {
                             color);
                 }
             }
-            WorldRenderUtils.draw(context, builder.build());
-        } finally {
-            WorldRenderUtils.closeQuietly(context);
-        }
+        });
     }
 
     // 只画体素并集的硬边
@@ -57,9 +51,7 @@ public final class BlockHighlightRenderUtils {
             return;
         }
 
-        RenderContext context = WorldRenderUtils.createOutlineContext(id);
-        try {
-            BufferBuilder builder = context.getBuilder();
+        WorldRenderUtils.drawBatch(WorldRenderUtils.createOutlineContext(id), builder -> {
             int[] edges = geometry.edges();
             int edgeCount = geometry.edgeCount();
 
@@ -78,10 +70,7 @@ public final class BlockHighlightRenderUtils {
                         (float) (endX - cameraPosition.x), (float) (endY - cameraPosition.y), (float) (endZ - cameraPosition.z),
                         color);
             }
-            WorldRenderUtils.draw(context, builder.build());
-        } finally {
-            WorldRenderUtils.closeQuietly(context);
-        }
+        });
     }
 
     private static void drawLine(BufferBuilder builder, float minX, float minY, float minZ,

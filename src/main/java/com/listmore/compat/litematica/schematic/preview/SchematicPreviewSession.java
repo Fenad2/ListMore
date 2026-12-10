@@ -5,7 +5,7 @@ import com.listmore.compat.litematica.schematic.preview.SchematicPreviewLoader.F
 import com.listmore.compat.litematica.schematic.preview.SchematicPreviewLoader.LoadRequest;
 import com.listmore.compat.litematica.schematic.preview.SchematicPreviewLoader.SchematicInfo;
 import com.listmore.compat.litematica.schematic.preview.model.SchematicPreviewModel;
-import com.listmore.compat.litematica.schematic.preview.render.SchematicPreviewRenderManager;
+import com.listmore.compat.litematica.schematic.preview.render.SchematicPreviewRenderer;
 
 import java.nio.file.Path;
 import java.util.concurrent.CancellationException;
@@ -16,7 +16,7 @@ import java.util.concurrent.CompletionException;
 public final class SchematicPreviewSession {
     private static final long FILE_CHECK_INTERVAL_NANOS = 1_000_000_000L;
     private final SchematicPreviewTransform transform = new SchematicPreviewTransform();
-    private final SchematicPreviewRenderManager renderer = new SchematicPreviewRenderManager();
+    private final SchematicPreviewRenderer renderer = new SchematicPreviewRenderer();
     private Path file;
     private FileStamp fileStamp;
     private CompletableFuture<FileStamp> fileCheck;
@@ -33,7 +33,7 @@ public final class SchematicPreviewSession {
         return this.transform;
     }
 
-    public SchematicPreviewRenderManager renderer() {
+    public SchematicPreviewRenderer renderer() {
         return this.renderer;
     }
 
@@ -114,7 +114,6 @@ public final class SchematicPreviewSession {
             if (this.loadRequest.modelFuture().isDone()) {
                 this.model = this.loadRequest.modelFuture().join();
                 this.releaseLoad();
-                this.renderer.modelChanged();
                 ListMore.LOGGER.debug("Schematic preview model ready for {} after {} ms",
                         this.file.getFileName(), this.elapsedMillis());
             }

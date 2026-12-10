@@ -8,7 +8,6 @@ import com.google.common.collect.ImmutableList;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.listmore.ListMore;
-import com.listmore.feature.entityRenderingBlacklist.EntityRenderBlacklist;
 
 import fi.dy.masa.malilib.config.ConfigManager;
 import fi.dy.masa.malilib.config.ConfigUtils;
@@ -136,7 +135,6 @@ public class ListMoreConfigs implements IConfigHandler {
     private static ConfigStringList createEntityRenderingBlacklistList() {
         ConfigStringList config = createConfig(new ConfigStringList("entityRenderingBlacklistList", ImmutableList.of()), value -> {
             ListEntryToggleConfig.refresh(value);
-            EntityRenderBlacklist.refreshBlockedEntityTypes(value.getStrings());
             INSTANCE.save();
         });
         ListEntryToggleConfig.register(config, "entityRenderingBlacklistStates");
@@ -272,7 +270,6 @@ public class ListMoreConfigs implements IConfigHandler {
     public void load() {
         loadFromFile();
         ListEntryToggleConfig.refreshAll();
-        EntityRenderBlacklist.refreshBlockedEntityTypes();
     }
 
     @Override

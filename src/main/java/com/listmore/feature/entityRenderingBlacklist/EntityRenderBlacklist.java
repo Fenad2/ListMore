@@ -1,10 +1,5 @@
 package com.listmore.feature.entityRenderingBlacklist;
 
-import java.util.HashSet;
-import java.util.List;
-import java.util.Locale;
-import java.util.Set;
-
 import com.listmore.config.ListEntryToggleConfig;
 import com.listmore.config.ListMoreConfigs;
 import com.listmore.utils.EntityIdUtils;
@@ -15,8 +10,6 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
 
 public final class EntityRenderBlacklist {
-    private static Set<String> blockedEntityIds = Set.of();
-
     private EntityRenderBlacklist() {
     }
 
@@ -27,8 +20,7 @@ public final class EntityRenderBlacklist {
         }
 
         String entityId = EntityIdUtils.normalizedId(entity.getType());
-        if (!blockedEntityIds.contains(entityId)
-                || !ListEntryToggleConfig.isEnabledNormalized(ListMoreConfigs.Generic.ENTITY_RENDERING_BLACKLIST_LIST, entityId)) {
+        if (!ListEntryToggleConfig.isEnabledNormalized(ListMoreConfigs.Generic.ENTITY_RENDERING_BLACKLIST_LIST, entityId)) {
             return false;
         }
 
@@ -44,31 +36,5 @@ public final class EntityRenderBlacklist {
 
         Vec3 cameraPosition = WorldRenderUtils.getCameraPosition();
         return cameraPosition.distanceToSqr(entity.position()) > (double) range * range;
-    }
-
-    public static void refreshBlockedEntityTypes() {
-        refreshBlockedEntityTypes(ListMoreConfigs.Generic.ENTITY_RENDERING_BLACKLIST_LIST.getStrings());
-    }
-
-    // 根据填写的实体 ID 列表刷新实体类型集合
-    public static void refreshBlockedEntityTypes(List<String> entries) {
-        Set<String> entityIds = new HashSet<>();
-
-        for (String entry : entries) {
-            String entityId = parseEntityId(entry);
-            if (entityId != null) {
-                entityIds.add(entityId);
-            }
-        }
-
-        blockedEntityIds = Set.copyOf(entityIds);
-    }
-
-    private static String parseEntityId(String entry) {
-        if (entry == null) {
-            return null;
-        }
-        String entityId = entry.trim().toLowerCase(Locale.ROOT);
-        return entityId.isEmpty() ? null : entityId;
     }
 }

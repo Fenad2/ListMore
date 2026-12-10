@@ -26,33 +26,28 @@ public final class ListEntryToggleConfig {
         return REGISTERED_LISTS.containsKey(config);
     }
 
-    public static boolean isEnabled(IConfigStringList config, String entry) {
-        EntryStates states = REGISTERED_LISTS.get(config);
-        return states != null && states.isEnabled(entry);
-    }
-
     public static boolean isEnabledNormalized(IConfigStringList config, String normalizedEntry) {
-        EntryStates states = REGISTERED_LISTS.get(config);
-        return states != null && states.isEnabledNormalized(normalizedEntry);
+        return requireRegistered(config).isEnabledNormalized(normalizedEntry);
     }
 
     public static boolean getStateOrDefault(IConfigStringList config, String entry) {
-        EntryStates states = REGISTERED_LISTS.get(config);
-        return states != null && states.getStateOrDefault(entry);
+        return requireRegistered(config).getStateOrDefault(entry);
     }
 
     public static void toggle(IConfigStringList config, String entry) {
-        EntryStates states = REGISTERED_LISTS.get(config);
-        if (states != null) {
-            states.toggle(entry);
-        }
+        requireRegistered(config).toggle(entry);
     }
 
     public static void refresh(IConfigStringList config) {
+        requireRegistered(config).refresh(config.getStrings());
+    }
+
+    private static EntryStates requireRegistered(IConfigStringList config) {
         EntryStates states = REGISTERED_LISTS.get(config);
-        if (states != null) {
-            states.refresh(config.getStrings());
+        if (states == null) {
+            throw new IllegalArgumentException("Unregistered list toggle config: " + config.getName());
         }
+        return states;
     }
 
     public static void refreshAll() {
@@ -81,10 +76,6 @@ public final class ListEntryToggleConfig {
             this.jsonKey = jsonKey;
         }
 
-        private boolean isEnabled(String entry) {
-            return Boolean.TRUE.equals(values.get(normalize(entry)));
-        }
-
         private boolean isEnabledNormalized(String normalizedEntry) {
             return Boolean.TRUE.equals(values.get(normalizedEntry));
         }
@@ -96,7 +87,7 @@ public final class ListEntryToggleConfig {
         private void toggle(String entry) {
             String normalized = normalize(entry);
             if (!normalized.isEmpty()) {
-                values.put(normalized, !getStateOrDefault(normalized));
+                values.put(normalized, !values.getOrDefault(normalized, true));
             }
         }
 

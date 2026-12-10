@@ -78,7 +78,7 @@ public final class SchematicPreviewOverlay {
         RenderUtils.drawRect(context, layout.x() + layout.width() - 1, layout.y(), 1, layout.height(), BORDER_COLOR);
     }
 
-    // 当渲染后端不可用时显示的占位符，绘制一个绿色方框和方块数量
+    // 网格尚未提交时显示方块数量
     private static void drawModelPlaceholder(
             //#if MC >= 1.21.11
             //$$ GuiContext context,

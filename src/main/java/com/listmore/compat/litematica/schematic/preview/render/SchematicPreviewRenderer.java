@@ -138,20 +138,18 @@ import org.joml.Vector3f;
 import org.joml.Vector4f;
 import org.lwjgl.system.MemoryStack;
 
-public final class SchematicPreviewRenderer implements SchematicPreviewRenderBackend {
+public final class SchematicPreviewRenderer implements AutoCloseable {
     private static final long BUILD_BUDGET_NANOS = 2_000_000L;
     private static final int MAX_SECTIONS_PER_FRAME = 2;
     private static final long SMALL_MODEL_BUILD_BUDGET_NANOS = 8_000_000L;
     private static final int SMALL_MODEL_MAX_SECTIONS_PER_FRAME = 8;
     private static final int SMALL_MODEL_MAX_BLOCKS = 4_096;
-    private static final int MAX_BUILD_ATTEMPTS = 3;
     // 每个模型 Section 对应一个独立 GPU 网格
     private final List<ChunkMesh> meshes = new ArrayList<>();
     private List<SchematicPreviewModel.Section> pendingSections = List.of();
     private int nextSection;
-    private long nextBuildAttemptNanos;
-    private int buildFailures;
-    private long builtRevision = Long.MIN_VALUE;
+    private SchematicPreviewModel currentModel;
+    private boolean failed;
     private long meshBuildStartedNanos;
     private boolean meshBuildCompleteLogged;
     private SchematicPreviewWorld world;
@@ -170,8 +168,6 @@ public final class SchematicPreviewRenderer implements SchematicPreviewRenderBac
     //$$ private final Projection previewProjection = new Projection();
 //#endif
     private GpuBuffer globalUniform;
-    private boolean rebuildFailureLogged;
-    private boolean renderFailureLogged;
 
     //#if MC >= 1.21.10
     //$$ private SubmitNodeStorage blockEntitySubmitNodes;
@@ -186,56 +182,44 @@ public final class SchematicPreviewRenderer implements SchematicPreviewRenderBac
     //$$ private BlockModelRendererSchematic blockModelRenderer;
     //#endif
     // 将原理图模型渲染到离屏帧缓冲，再将结果贴图绘制到 GUI 面板
-    // 流程：校验模型 -> 确保帧缓冲尺寸 -> 增量重建网格 -> 清空帧缓冲 -> 3D 渲染 -> 贴图到 GUI
-    public boolean render(Object rawContext, SchematicPreviewLayout layout, SchematicPreviewTransform transform,
-                          SchematicPreviewModel model, long revision) {
-        //#if MC >= 1.21.11
-        //$$ GuiContext context = (GuiContext) rawContext;
-        //#else
-        GuiGraphics context = (GuiGraphics) rawContext;
-        //#endif
-        if (model == null || model.isEmpty() || layout.contentWidth() <= 0 || layout.contentHeight() <= 0) {
+    // 流程：初始化模型 -> 确保帧缓冲尺寸 -> 增量重建网格 -> 3D 渲染 -> 贴图到 GUI
+    public boolean render(
+            //#if MC >= 1.21.11
+            //$$ GuiContext context,
+            //#else
+            GuiGraphics context,
+            //#endif
+            SchematicPreviewLayout layout, SchematicPreviewTransform transform, SchematicPreviewModel model) {
+        if (this.failed || model.isEmpty() || layout.contentWidth() <= 0 || layout.contentHeight() <= 0
+                || Minecraft.getInstance().level == null) {
             return false;
         }
-        // 确保离屏帧缓冲尺寸与当前预览区域匹配
-        this.ensureTarget(layout.contentWidth(), layout.contentHeight());
-        // 模型变化时初始化构建队列，之后每帧只消耗固定时间
-        if (this.builtRevision != revision) {
-            try {
-                this.beginRebuild(model, revision);
-                this.rebuildFailureLogged = false;
-            } catch (Throwable throwable) {
-                if (!this.rebuildFailureLogged) {
-                    ListMore.LOGGER.error("Failed to build schematic preview meshes", throwable);
-                    this.rebuildFailureLogged = true;
-                }
-                return false;
-            }
-        }
-        if (this.hasFailure()) {
-            return false;
-        }
-        int previousSection = this.nextSection;
         try {
-            this.buildPendingSections(model);
-            if (this.nextSection > previousSection) {
-                this.rebuildFailureLogged = false;
+            if (this.currentModel != model) {
+                this.beginRebuild(model);
             }
-            if (!this.meshBuildCompleteLogged && this.nextSection >= this.pendingSections.size()) {
-                this.meshBuildCompleteLogged = true;
-                ListMore.LOGGER.debug("Schematic preview meshes ready in {} ms ({} sections)",
-                        (System.nanoTime() - this.meshBuildStartedNanos) / 1_000_000.0,
-                        this.pendingSections.size());
-            }
-        } catch (Throwable throwable) {
-            if (!this.rebuildFailureLogged) {
-                ListMore.LOGGER.error("Failed to build schematic preview section", throwable);
-                this.rebuildFailureLogged = true;
-            }
-            this.closeBuiltMeshes();
-            this.nextSection = 0;
-            this.buildFailures++;
-            this.nextBuildAttemptNanos = System.nanoTime() + 250_000_000L;
+            return this.renderPreview(context, layout, transform, model);
+        } catch (RuntimeException exception) {
+            this.failed = true;
+            ListMore.LOGGER.error("Failed to render schematic preview", exception);
+            return false;
+        }
+    }
+
+    private boolean renderPreview(
+            //#if MC >= 1.21.11
+            //$$ GuiContext context,
+            //#else
+            GuiGraphics context,
+            //#endif
+            SchematicPreviewLayout layout, SchematicPreviewTransform transform, SchematicPreviewModel model) {
+        this.ensureTarget(layout.contentWidth(), layout.contentHeight());
+        this.buildPendingSections(model);
+        if (!this.meshBuildCompleteLogged && this.nextSection >= this.pendingSections.size()) {
+            this.meshBuildCompleteLogged = true;
+            ListMore.LOGGER.debug("Schematic preview meshes ready in {} ms ({} sections)",
+                    (System.nanoTime() - this.meshBuildStartedNanos) / 1_000_000.0,
+                    this.pendingSections.size());
         }
         if (this.meshes.isEmpty() && !this.world.hasBlockEntityData()) {
             return false;
@@ -250,17 +234,7 @@ public final class SchematicPreviewRenderer implements SchematicPreviewRenderBac
         RenderSystem.getDevice().createCommandEncoder().clearColorAndDepthTextures(
                 this.target.getColorTexture(), 0xFF1B2028, this.target.getDepthTexture(), 1.0D);
         //#endif
-        try {
-            // 3D渲染阶段：设置相机投影并绘制所有网格到离屏帧缓冲
-            this.renderTarget(model, transform);
-            this.renderFailureLogged = false;
-        } catch (Throwable throwable) {
-            if (!this.renderFailureLogged) {
-                ListMore.LOGGER.error("Failed to render schematic preview", throwable);
-                this.renderFailureLogged = true;
-            }
-            return false;
-        }
+        this.renderTarget(model, transform);
         // 将离屏帧缓冲的纹理贴图到 GUI 面板的指定区域
         //#if MC < 1.21.11
         GuiGraphicsAccessor graphics = (GuiGraphicsAccessor) context;
@@ -313,11 +287,8 @@ public final class SchematicPreviewRenderer implements SchematicPreviewRenderBac
     }
 
     // 初始化增量构建
-    private void beginRebuild(SchematicPreviewModel model, long revision) {
+    private void beginRebuild(SchematicPreviewModel model) {
         this.closeMeshes();
-        this.nextSection = 0;
-        this.nextBuildAttemptNanos = 0L;
-        this.buildFailures = 0;
         this.meshBuildStartedNanos = System.nanoTime();
         this.meshBuildCompleteLogged = false;
         if (this.world == null) {
@@ -334,12 +305,11 @@ public final class SchematicPreviewRenderer implements SchematicPreviewRenderBac
             float dz = section.minZ() + 8.0F - centerZ;
             return dx * dx + dy * dy + dz * dz;
         }));
-        this.builtRevision = revision;
+        this.currentModel = model;
     }
 
     private void buildPendingSections(SchematicPreviewModel model) {
-        if (this.nextSection >= this.pendingSections.size()
-                || System.nanoTime() < this.nextBuildAttemptNanos) {
+        if (this.nextSection >= this.pendingSections.size()) {
             return;
         }
         // 小模型优先在一帧完成，大模型受数量和时间预算限制以避免卡住 GUI 绘制
@@ -434,9 +404,9 @@ public final class SchematicPreviewRenderer implements SchematicPreviewRenderBac
                                 .collectParts(random));
                 //#endif
             }
-        } catch (Throwable throwable) {
+        } catch (RuntimeException | Error failure) {
             chunk.discard();
-            throw throwable;
+            throw failure;
         } finally {
             //#if MC >= 26.1
             //$$ renderer.disableCache();
@@ -726,16 +696,10 @@ public final class SchematicPreviewRenderer implements SchematicPreviewRenderBac
     }
 
     private void closeMeshes() {
-        this.closeBuiltMeshes();
-        this.pendingSections = List.of();
-        this.nextSection = 0;
-        this.nextBuildAttemptNanos = 0L;
-        this.buildFailures = 0;
-    }
-
-    private void closeBuiltMeshes() {
         this.meshes.forEach(ChunkMesh::close);
         this.meshes.clear();
+        this.pendingSections = List.of();
+        this.nextSection = 0;
     }
 
     // Block entities must remain outside the section meshes: their renderers are dynamic.
@@ -1003,16 +967,18 @@ public final class SchematicPreviewRenderer implements SchematicPreviewRenderBac
         //#endif
     }
 
-    @Override
     public void clearModel() {
         // 仅释放与当前快照关联的网格，离屏目标和通用 Uniform 留给下一次预览复用
         this.closeMeshes();
-        this.builtRevision = Long.MIN_VALUE;
+        this.currentModel = null;
+        this.failed = false;
+        if (this.world != null) {
+            this.world.setModel(null);
+        }
     }
 
-    @Override
     public boolean hasFailure() {
-        return this.buildFailures >= MAX_BUILD_ATTEMPTS;
+        return this.failed;
     }
 
     // 快照变化时重建 GPU 缓冲区
@@ -1071,19 +1037,19 @@ public final class SchematicPreviewRenderer implements SchematicPreviewRenderBac
                                     GpuBuffer.USAGE_INDEX | GpuBuffer.USAGE_COPY_DST, mesh.indexBuffer());
                             buffers.put(entry.getKey(), new SectionBuffers(vertex, index,
                                     mesh.drawState().indexCount(), mesh.drawState().indexType()));
-                        } catch (Throwable throwable) {
+                        } catch (RuntimeException | Error failure) {
                             vertex.close();
                             if (index != null) {
                                 index.close();
                             }
-                            throw throwable;
+                            throw failure;
                         }
                     }
                 }
                 return buffers.isEmpty() ? null : new ChunkMesh(position, centerY, buffers);
-            } catch (Throwable throwable) {
+            } catch (RuntimeException | Error failure) {
                 buffers.values().forEach(SectionBuffers::close);
-                throw throwable;
+                throw failure;
             } finally {
                 this.discard();
             }
@@ -1133,8 +1099,7 @@ public final class SchematicPreviewRenderer implements SchematicPreviewRenderBac
 
     @Override
     public void close() {
-        this.closeMeshes();
-        this.builtRevision = Long.MIN_VALUE;
+        this.clearModel();
         this.world = null;
         //#if MC >= 1.21.10
         //$$ if (this.blockEntityFeatureDispatcher != null) {
