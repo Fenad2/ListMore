@@ -2,9 +2,14 @@ package com.listmore.compat.litematica.schematic.preview.render;
 
 import com.listmore.compat.litematica.schematic.preview.model.SchematicPreviewModel;
 
-import java.util.Collection;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Supplier;
 
 import fi.dy.masa.litematica.world.FakeLightingProvider;
 
@@ -13,10 +18,9 @@ import fi.dy.masa.litematica.world.FakeLightingProvider;
 //#else
 import net.minecraft.world.level.BlockAndTintGetter;
 //#endif
-import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
-import net.minecraft.nbt.TagParser;
+import net.minecraft.client.multiplayer.ClientLevel;
 //#if MC >= 26.1
 //$$ import net.minecraft.world.level.CardinalLighting;
 //#else
@@ -32,32 +36,60 @@ import org.jetbrains.annotations.Nullable;
 
 // 构建预览方块网格时使用的只读世界视图
 final class SchematicPreviewWorld implements BlockAndTintGetter {
-    private final Minecraft minecraft;
+    private final ClientLevel level;
     private final LevelLightEngine lightEngine;
-    private final Map<BlockPos, String> blockEntityData = new LinkedHashMap<>();
     private final Map<BlockPos, BlockEntity> blockEntities = new LinkedHashMap<>();
-    private SchematicPreviewModel model;
+    private final Set<BlockPos> failedEntities = new HashSet<>();
+    private final List<BlockEntity> renderableEntities = new ArrayList<>();
+    private final SchematicPreviewModel model;
+    private final ThreadLocal<DecodedSection> decoded = new ThreadLocal<>();
+    private final Iterator<Map.Entry<BlockPos, Supplier<CompoundTag>>> pendingEntities;
+    private final boolean workerView;
+    private int processedEntities;
+    //#if MC < 26.1
+    private final float[] shade = new float[Direction.values().length];
+    private final float unshaded;
+    //#endif
 
-    SchematicPreviewWorld(Minecraft minecraft) {
-        this.minecraft = minecraft;
-        this.lightEngine = new FakeLightingProvider(minecraft.level.getChunkSource());
-    }
-
-    public void setModel(SchematicPreviewModel model) {
+    SchematicPreviewWorld(ClientLevel level, SchematicPreviewModel model, boolean workerView) {
+        this.level = level;
         this.model = model;
-        this.blockEntities.clear();
-        this.blockEntityData.clear();
-        if (model != null) {
-            this.blockEntityData.putAll(model.blockEntityData());
+        this.workerView = workerView;
+        this.lightEngine = new FakeLightingProvider(level.getChunkSource());
+        this.pendingEntities = model.blockEntityData().entrySet().iterator();
+        //#if MC < 26.1
+        for (Direction direction : Direction.values()) {
+            this.shade[direction.ordinal()] = level.getShade(direction, true);
         }
+        this.unshaded = level.getShade(Direction.UP, false);
+        //#endif
     }
 
     @Override
     public BlockState getBlockState(BlockPos pos) {
-        if (this.model == null) {
-            return Blocks.AIR.defaultBlockState();
+        DecodedSection current = this.decoded.get();
+        if (current != null) {
+            int x = pos.getX() - current.x();
+            int y = pos.getY() - current.y();
+            int z = pos.getZ() - current.z();
+            if (((x | y | z) & ~15) == 0) {
+                BlockState state = current.states()[(y << 8) | (z << 4) | x];
+                return state != null ? state : Blocks.AIR.defaultBlockState();
+            }
         }
+        // 跨 Section 查询直接读取索引，邻区网格尚未构建时判断遮挡
         return this.model.blockStateAt(pos.getX(), pos.getY(), pos.getZ());
+    }
+
+    void useDecodedSection(SchematicPreviewModel.Section section, BlockState[] states) {
+        this.decoded.set(new DecodedSection(section.minX(), section.minY(), section.minZ(), states));
+    }
+
+    void clearDecodedSection() {
+        this.decoded.remove();
+    }
+
+    private record DecodedSection(int x, int y, int z, BlockState[] states) {
     }
 
     @Override
@@ -68,44 +100,64 @@ final class SchematicPreviewWorld implements BlockAndTintGetter {
     @Nullable
     @Override
     public BlockEntity getBlockEntity(BlockPos pos) {
-        BlockEntity existing = this.blockEntities.get(pos);
-        if (existing != null || !this.blockEntityData.containsKey(pos)) {
-            return existing;
+        var data = this.model.blockEntityData().get(pos);
+        if (data == null) {
+            return null;
         }
-        BlockEntity created = this.createBlockEntity(pos, this.blockEntityData.get(pos));
-        if (created != null) {
-            this.blockEntities.put(pos.immutable(), created);
+        if (this.workerView) {
+            throw new IllegalStateException("Preview block entity requires the client thread");
         }
-        return created;
+        BlockEntity entity = this.blockEntities.get(pos);
+        if (entity != null || this.failedEntities.contains(pos)) {
+            return entity;
+        }
+        BlockPos key = pos.immutable();
+        entity = this.createBlockEntity(key, data);
+        if (entity == null) {
+            this.failedEntities.add(key);
+        } else {
+            this.blockEntities.put(key, entity);
+            this.renderableEntities.add(entity);
+        }
+        return entity;
     }
 
-    public Collection<BlockEntity> blockEntities() {
-        for (BlockPos position : this.blockEntityData.keySet()) {
-            this.getBlockEntity(position);
+    public List<BlockEntity> blockEntities() {
+        return this.renderableEntities;
+    }
+
+    // 分帧创建方块实体，避免集中初始化拖慢预览
+    public void prepareBlockEntities() {
+        long deadline = System.nanoTime() + 1_000_000L;
+        for (int i = 0; i < 16 && this.pendingEntities.hasNext(); i++) {
+            this.getBlockEntity(this.pendingEntities.next().getKey());
+            this.processedEntities++;
+            if (System.nanoTime() >= deadline) {
+                break;
+            }
         }
-        return this.blockEntities.values();
+    }
+
+    public boolean blockEntitiesReady() {
+        return this.processedEntities == this.model.blockEntityData().size();
     }
 
     public boolean hasBlockEntityData() {
-        return !this.blockEntityData.isEmpty();
+        return !this.model.blockEntityData().isEmpty();
     }
 
     @Nullable
-    private BlockEntity createBlockEntity(BlockPos position, String serializedNbt) {
-        if (this.minecraft.level == null) {
-            return null;
-        }
+    private BlockEntity createBlockEntity(BlockPos position, Supplier<CompoundTag> data) {
         try {
-            // 所有受支持的 MC 版本 TagParser 都只提供 parseCompoundFully(String)
-            CompoundTag nbt = TagParser.parseCompoundFully(serializedNbt);
+            CompoundTag nbt = data.get();
             nbt.putInt("x", position.getX());
             nbt.putInt("y", position.getY());
             nbt.putInt("z", position.getZ());
             BlockEntity blockEntity = BlockEntity.loadStatic(position, this.getBlockState(position), nbt,
-                    this.minecraft.level.registryAccess());
+                    this.level.registryAccess());
             if (blockEntity != null) {
                 // Renderers need a real client Level for registries, models and component lookups.
-                blockEntity.setLevel(this.minecraft.level);
+                blockEntity.setLevel(this.level);
                 blockEntity.clearRemoved();
             }
             return blockEntity;
@@ -116,7 +168,7 @@ final class SchematicPreviewWorld implements BlockAndTintGetter {
 
     @Override
     public int getHeight() {
-        return this.model != null ? Math.max(1, this.model.size().getY()) : 1;
+        return Math.max(1, this.model.size().getY());
     }
 
     @Override
@@ -137,12 +189,15 @@ final class SchematicPreviewWorld implements BlockAndTintGetter {
     //#else
     @Override
     public float getShade(Direction direction, boolean shaded) {
-        return this.minecraft.level.getShade(direction, shaded);
+        return shaded ? this.shade[direction.ordinal()] : this.unshaded;
     }
     //#endif
 
     @Override
     public int getBlockTint(BlockPos pos, ColorResolver resolver) {
-        return resolver.getColor(this.minecraft.level.getBiome(pos).value(), pos.getX(), pos.getZ());
+        if (this.workerView) {
+            throw new IllegalStateException("Preview tint requires the client thread");
+        }
+        return resolver.getColor(this.level.getBiome(pos).value(), pos.getX(), pos.getZ());
     }
 }

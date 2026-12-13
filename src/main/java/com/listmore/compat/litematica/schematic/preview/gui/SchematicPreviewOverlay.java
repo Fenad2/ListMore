@@ -34,7 +34,7 @@ public final class SchematicPreviewOverlay {
         drawBorder(context, layout);
 
         if (session.isLoading()) {
-            drawCentered(context, layout, StringUtils.translate("listmore.schematic_preview.loading"));
+            drawLoading(context, layout, session);
         } else if (session.hasFailure()) {
             drawCentered(context, layout, StringUtils.translate("listmore.schematic_preview.failed"));
         } else if (session.model() != null) {
@@ -43,14 +43,31 @@ public final class SchematicPreviewOverlay {
                 drawCentered(context, layout, StringUtils.translate("listmore.schematic_preview.failed"));
             } else if (rendered) {
                 session.previewRendered();
+            } else if (session.renderer().isReady()) {
+                if (!session.renderer().renderThumbnail(context, layout, session.info().thumbnail())) {
+                    drawCentered(context, layout, StringUtils.translate("listmore.schematic_preview.no_geometry"));
+                }
             } else {
-                drawModelPlaceholder(context, layout, session.model().blockCount());
+                drawLoading(context, layout, session);
             }
         } else {
             drawCentered(context, layout, StringUtils.translate("listmore.schematic_preview.empty"));
         }
 
         drawButton(context, layout.resetBounds(), "↻", mouseX, mouseY);
+    }
+
+    // 加载时优先显示内嵌缩略图，否则显示加载文字
+    private static void drawLoading(
+            //#if MC >= 1.21.11
+            //$$ GuiContext context,
+            //#else
+            GuiGraphics context,
+            //#endif
+            SchematicPreviewLayout layout, SchematicPreviewSession session) {
+        if (session.info() == null || !session.renderer().renderThumbnail(context, layout, session.info().thumbnail())) {
+            drawCentered(context, layout, StringUtils.translate("listmore.schematic_preview.loading"));
+        }
     }
 
     private static void drawButton(
@@ -76,28 +93,6 @@ public final class SchematicPreviewOverlay {
         RenderUtils.drawRect(context, layout.x(), layout.y() + layout.height() - 1, layout.width(), 1, BORDER_COLOR);
         RenderUtils.drawRect(context, layout.x(), layout.y(), 1, layout.height(), BORDER_COLOR);
         RenderUtils.drawRect(context, layout.x() + layout.width() - 1, layout.y(), 1, layout.height(), BORDER_COLOR);
-    }
-
-    // 网格尚未提交时显示方块数量
-    private static void drawModelPlaceholder(
-            //#if MC >= 1.21.11
-            //$$ GuiContext context,
-            //#else
-            GuiGraphics context,
-            //#endif
-            SchematicPreviewLayout layout, int blockCount) {
-        int centerX = layout.x() + layout.width() / 2;
-        int centerY = layout.y() + Math.max(20, (layout.height() - 56) / 2);
-        int halfWidth = Math.min(36, Math.max(12, layout.width() / 4));
-        int halfHeight = Math.min(25, Math.max(8, layout.height() / 6));
-        RenderUtils.drawRect(context, centerX - halfWidth, centerY - halfHeight, halfWidth * 2, 1, 0xFF8CC6A2);
-        RenderUtils.drawRect(context, centerX - halfWidth, centerY + halfHeight, halfWidth * 2, 1, 0xFF8CC6A2);
-        RenderUtils.drawRect(context, centerX - halfWidth, centerY - halfHeight, 1, halfHeight * 2, 0xFF8CC6A2);
-        RenderUtils.drawRect(context, centerX + halfWidth, centerY - halfHeight, 1, halfHeight * 2, 0xFF8CC6A2);
-        drawCenteredAt(context, centerX, centerY - 4, 0xFFBFD9C7,
-                StringUtils.translate("listmore.schematic_preview.building"));
-        drawCenteredAt(context, centerX, centerY + 8, 0xFF9FB4C2,
-                StringUtils.translate("listmore.schematic_preview.blocks", blockCount));
     }
 
     private static void drawCentered(

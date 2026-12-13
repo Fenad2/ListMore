@@ -76,5 +76,6 @@
   "listmore.config.generic.comment.placementAssist": "手持柵欄或玻璃板等瞄準方塊側面上部或下部時，吸附到方塊上面或下面",
   "listmore.config.generic.name.containerSignalPreview": "容器訊號預覽",
   "listmore.config.generic.prettyName.containerSignalPreview": "容器訊號預覽",
-  "listmore.config.generic.comment.containerSignalPreview": "在開啟的方塊容器介面左上角顯示比較器訊號強度"
+  "listmore.config.generic.comment.containerSignalPreview": "在開啟的方塊容器介面左上角顯示比較器訊號強度",
+  "listmore.schematic_preview.no_geometry": "沒有可預覽的方塊"
 }

@@ -76,5 +76,6 @@
   "listmore.config.generic.comment.placementAssist": "When aiming at the upper or lower part of a block's side while holding a fence or glass pane, it snaps to the top or bottom of the block.",
   "listmore.config.generic.name.containerSignalPreview": "Container Signal Preview",
   "listmore.config.generic.prettyName.containerSignalPreview": "Container Signal Preview",
-  "listmore.config.generic.comment.containerSignalPreview": "Show the comparator signal strength of the open block container."
+  "listmore.config.generic.comment.containerSignalPreview": "Show the comparator signal strength of the open block container.",
+  "listmore.schematic_preview.no_geometry": "No visible blocks"
 }

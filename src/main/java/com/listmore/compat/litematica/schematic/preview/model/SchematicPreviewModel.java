@@ -1,25 +1,33 @@
 package com.listmore.compat.litematica.schematic.preview.model;
 
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Vec3i;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 
-public final class SchematicPreviewModel {
-    // 统一包围盒的全局尺寸；所有 Section 坐标均相对于该包围盒原点
-    private final Vec3i size;
-    private final SchematicPreviewSectionStorage sections;
-    private final Map<BlockPos, String> blockEntityData;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Supplier;
 
-    SchematicPreviewModel(Vec3i size, SchematicPreviewSectionStorage sections,
-                          Map<BlockPos, String> blockEntityData) {
+public final class SchematicPreviewModel {
+    private final Vec3i size;
+    private final Long2ObjectMap<Section> byPosition;
+    private final List<Section> sections;
+    private final Map<BlockPos, Supplier<CompoundTag>> blockEntities;
+    private final long estimatedBytes;
+
+    SchematicPreviewModel(Vec3i size, Long2ObjectMap<Section> byPosition, List<Section> sections,
+                          Map<BlockPos, Supplier<CompoundTag>> blockEntities, long estimatedBytes) {
         this.size = size;
-        this.sections = sections;
-        this.blockEntityData = Map.copyOf(new LinkedHashMap<>(blockEntityData));
+        this.byPosition = byPosition;
+        this.sections = List.copyOf(sections);
+        this.blockEntities = Collections.unmodifiableMap(new LinkedHashMap<>(blockEntities));
+        this.estimatedBytes = estimatedBytes;
     }
 
     public Vec3i size() {
@@ -27,90 +35,93 @@ public final class SchematicPreviewModel {
     }
 
     public List<Section> sections() {
-        return this.sections.values();
+        return this.sections;
     }
 
-    public int blockCount() {
-        return this.sections.blockCount();
+    public long estimatedBytes() {
+        return this.estimatedBytes;
     }
 
-    public boolean isEmpty() {
-        return this.sections.isEmpty() && this.blockEntityData.isEmpty();
-    }
-
-    public Map<BlockPos, String> blockEntityData() {
-        return this.blockEntityData;
+    public Map<BlockPos, Supplier<CompoundTag>> blockEntityData() {
+        return this.blockEntities;
     }
 
     public BlockState blockStateAt(int x, int y, int z) {
         if (x < 0 || y < 0 || z < 0 || x >= this.size.getX() || y >= this.size.getY() || z >= this.size.getZ()) {
             return Blocks.AIR.defaultBlockState();
         }
-        return this.sections.blockStateAt(x, y, z);
+        Section section = this.byPosition.get(packPosition(x >> 4, y >> 4, z >> 4));
+        BlockState state = section == null ? null : section.stateAt(x, y, z);
+        return state == null ? Blocks.AIR.defaultBlockState() : state;
     }
 
-    static SchematicPreviewModel empty() {
-        return new SchematicPreviewModel(BlockPos.ZERO, SchematicPreviewSectionStorage.empty(), Map.of());
+    static long packPosition(int x, int y, int z) {
+        return ((long) x << 42) | ((long) y << 21) | z;
     }
 
     public static final class Section {
-        private final int sectionX;
-        private final int sectionY;
-        private final int sectionZ;
-        // 空气不存入数组，null 表示该局部位置为空气。
-        private final BlockState[] states;
-        private final int blockCount;
+        private final int x;
+        private final int y;
+        private final int z;
+        private final SchematicPreviewScanner.RegionSource firstRegion;
+        private List<SchematicPreviewScanner.RegionSource> otherRegions;
 
-        Section(int sectionX, int sectionY, int sectionZ, BlockState[] states) {
-            this.sectionX = sectionX;
-            this.sectionY = sectionY;
-            this.sectionZ = sectionZ;
-            this.states = states;
-            int count = 0;
-            for (BlockState state : states) {
-                if (state != null) {
-                    count++;
-                }
+        Section(int x, int y, int z, SchematicPreviewScanner.RegionSource region) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.firstRegion = region;
+        }
+
+        void addRegion(SchematicPreviewScanner.RegionSource region) {
+            if (this.otherRegions == null) {
+                this.otherRegions = new ArrayList<>();
             }
-            this.blockCount = count;
+            this.otherRegions.add(region);
         }
 
         public int sectionX() {
-            return this.sectionX;
+            return this.x;
         }
 
         public int sectionZ() {
-            return this.sectionZ;
+            return this.z;
         }
 
         public int minX() {
-            return this.sectionX << 4;
+            return this.x << 4;
         }
 
         public int minY() {
-            return this.sectionY << 4;
+            return this.y << 4;
         }
 
         public int minZ() {
-            return this.sectionZ << 4;
+            return this.z << 4;
         }
 
-        public int blockCount() {
-            return this.blockCount;
+        private BlockState stateAt(int x, int y, int z) {
+            BlockState state = this.firstRegion.stateAt(x, y, z);
+            if (state == null && this.otherRegions != null) {
+                for (var region : this.otherRegions) {
+                    state = region.stateAt(x, y, z);
+                    if (state != null) {
+                        break;
+                    }
+                }
+            }
+            return state;
         }
 
-        public BlockState stateAt(int x, int y, int z) {
-            BlockState state = this.states[localIndex(x, y, z)];
-            return state != null ? state : Blocks.AIR.defaultBlockState();
+        // 按区域顺序解码，重叠位置保留第一个非空气方块
+        public boolean decode(BlockState[] states) {
+            boolean nonempty = this.firstRegion.decode(this.minX(), this.minY(), this.minZ(), states, false);
+            if (this.otherRegions != null) {
+                for (var region : this.otherRegions) {
+                    nonempty |= region.decode(this.minX(), this.minY(), this.minZ(), states, true);
+                }
+            }
+            return nonempty;
         }
-
-        public BlockState stateAtIndex(int index) {
-            return this.states[index];
-        }
-    }
-
-    static int localIndex(int x, int y, int z) {
-        // 固定布局：x 为最低 4 位，随后是 z，最高 4 位为 y
-        return (y << 8) | (z << 4) | x;
     }
 }

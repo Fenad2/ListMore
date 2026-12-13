@@ -48,6 +48,18 @@ public final class ListMoreSchematicBrowser extends WidgetSchematicBrowser {
     }
 
     @Override
+    public void setLastSelectedEntry(@Nullable DirectoryEntry entry, int index) {
+        if (this.previewSession != null) {
+            if (isLitematic(entry)) {
+                this.previewSession.setFile(entry.getFullPath());
+            } else {
+                this.previewSession.clear();
+            }
+        }
+        super.setLastSelectedEntry(entry, index);
+    }
+
+    @Override
     protected void drawAdditionalContents(
             //#if MC >= 1.21.11
             //$$ GuiContext context,

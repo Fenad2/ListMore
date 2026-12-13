@@ -9,14 +9,21 @@ import com.listmore.mixin.accessor.GuiGraphicsAccessor;
 import com.listmore.mixin.accessor.GuiGraphicsScissorStackAccessor;
 //#endif
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalInt;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 //#if MC >= 26.3
 //$$ import net.minecraft.client.renderer.DynamicGpuData;
@@ -54,6 +61,7 @@ import com.mojang.blaze3d.ProjectionType;
 import com.mojang.blaze3d.buffers.Std140Builder;
 import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.blaze3d.platform.Lighting;
+import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.systems.RenderSystem;
 //#if MC >= 1.21.11 && MC < 26.2
 //$$ import com.mojang.blaze3d.textures.GpuSampler;
@@ -80,6 +88,7 @@ import net.minecraft.client.gui.GuiGraphics;
 //#endif
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Camera;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.gui.render.TextureSetup;
 //#if MC >= 26.3
 //#else
@@ -121,8 +130,12 @@ import net.minecraft.client.renderer.chunk.ChunkSectionLayerGroup;
 import net.minecraft.client.gui.render.state.BlitRenderState;
 //#endif
 import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.client.resources.model.ModelManager;
 import net.minecraft.core.BlockPos;
+//#if MC < 26.1
+import net.minecraft.core.registries.BuiltInRegistries;
+//#endif
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.util.Mth;
@@ -139,21 +152,39 @@ import org.joml.Vector4f;
 import org.lwjgl.system.MemoryStack;
 
 public final class SchematicPreviewRenderer implements AutoCloseable {
-    private static final long BUILD_BUDGET_NANOS = 2_000_000L;
-    private static final int MAX_SECTIONS_PER_FRAME = 2;
-    private static final long SMALL_MODEL_BUILD_BUDGET_NANOS = 8_000_000L;
-    private static final int SMALL_MODEL_MAX_SECTIONS_PER_FRAME = 8;
-    private static final int SMALL_MODEL_MAX_BLOCKS = 4_096;
+    private static final long BUILD_BUDGET_NANOS = 3_000_000L;
+    private static final long GPU_CACHE_BYTES = 64L * 1024 * 1024;
+    private static final long UPLOAD_BYTES_PER_FRAME = 4L * 1024 * 1024;
+    private static final long MAX_WORKER_LAYER_BYTES = 1024 * 1024;
+    private static final int BUILD_WORKERS = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() - 2));
+    private static final ThreadPoolExecutor BUILD_EXECUTOR = new ThreadPoolExecutor(BUILD_WORKERS, BUILD_WORKERS,
+            0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(), task -> {
+                Thread thread = new Thread(task, "ListMore preview geometry");
+                thread.setDaemon(true);
+                return thread;
+            });
     // 每个模型 Section 对应一个独立 GPU 网格
     private final List<ChunkMesh> meshes = new ArrayList<>();
-    private List<SchematicPreviewModel.Section> pendingSections = List.of();
-    private int nextSection;
+    private final LinkedHashMap<SchematicPreviewModel, CachedMeshes> cachedMeshes = new LinkedHashMap<>();
+    private final ArrayDeque<BuildTask> pending = new ArrayDeque<>();
+    private int nextToSchedule;
+    private int completedSections;
+    private long meshBytes;
+    private final List<ChunkMesh> sortedMeshes = new ArrayList<>();
+    private final Vector3f sortCamera = new Vector3f();
+    private boolean meshOrderDirty = true;
+    private int maxSequentialIndices;
+    private GpuTextureView atlasView;
+    private ClientLevel meshLevel;
     private SchematicPreviewModel currentModel;
     private boolean failed;
     private long meshBuildStartedNanos;
     private boolean meshBuildCompleteLogged;
     private SchematicPreviewWorld world;
+    private SchematicPreviewWorld workerWorld;
+    private RenderThreadBuild renderThreadBuild;
     private TextureTarget target;
+    private DynamicTexture thumbnail;
     private final Map<ChunkSectionLayer, ByteBufferBuilder> sectionAllocators =
             new EnumMap<>(ChunkSectionLayer.class);
     //#if MC >= 1.21.11
@@ -178,7 +209,7 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
     //#endif
     //#endif
     //#if MC >= 26.1
-    //$$ private final FluidRenderer fluidRenderer = new FluidRenderer(Minecraft.getInstance().getModelManager().getFluidStateModelSet());
+    //$$ private FluidRenderer fluidRenderer;
     //$$ private BlockModelRendererSchematic blockModelRenderer;
     //#endif
     // 将原理图模型渲染到离屏帧缓冲，再将结果贴图绘制到 GUI 面板
@@ -190,17 +221,22 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
             GuiGraphics context,
             //#endif
             SchematicPreviewLayout layout, SchematicPreviewTransform transform, SchematicPreviewModel model) {
-        if (this.failed || model.isEmpty() || layout.contentWidth() <= 0 || layout.contentHeight() <= 0
+        if (layout.contentWidth() <= 0 || layout.contentHeight() <= 0
                 || Minecraft.getInstance().level == null) {
             return false;
         }
         try {
+            this.checkRenderContext();
+            if (this.failed) {
+                return false;
+            }
             if (this.currentModel != model) {
                 this.beginRebuild(model);
             }
             return this.renderPreview(context, layout, transform, model);
         } catch (RuntimeException exception) {
             this.failed = true;
+            this.releaseMeshes(false);
             ListMore.LOGGER.error("Failed to render schematic preview", exception);
             return false;
         }
@@ -213,17 +249,19 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
             GuiGraphics context,
             //#endif
             SchematicPreviewLayout layout, SchematicPreviewTransform transform, SchematicPreviewModel model) {
-        this.ensureTarget(layout.contentWidth(), layout.contentHeight());
         this.buildPendingSections(model);
-        if (!this.meshBuildCompleteLogged && this.nextSection >= this.pendingSections.size()) {
+        this.world.prepareBlockEntities();
+        if (!this.meshBuildCompleteLogged && this.isReady()) {
             this.meshBuildCompleteLogged = true;
             ListMore.LOGGER.debug("Schematic preview meshes ready in {} ms ({} sections)",
                     (System.nanoTime() - this.meshBuildStartedNanos) / 1_000_000.0,
-                    this.pendingSections.size());
+                    model.sections().size());
         }
-        if (this.meshes.isEmpty() && !this.world.hasBlockEntityData()) {
+        if (this.meshes.isEmpty() && this.world.blockEntities().isEmpty()) {
             return false;
         }
+        this.ensureTarget(layout.contentWidth(), layout.contentHeight());
+        this.ensureSampler();
 
         // 清空帧缓冲的颜色和深度，背景色为0xFF1B2028
         //#if MC >= 26.2
@@ -235,6 +273,52 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
                 this.target.getColorTexture(), 0xFF1B2028, this.target.getDepthTexture(), 1.0D);
         //#endif
         this.renderTarget(model, transform);
+        this.blit(context, this.target.getColorTextureView(), layout.contentX(), layout.contentY(),
+                layout.contentWidth(), layout.contentHeight(), 1.0F, 0.0F);
+        return true;
+    }
+
+    public boolean renderThumbnail(
+            //#if MC >= 1.21.11
+            //$$ GuiContext context,
+            //#else
+            GuiGraphics context,
+            //#endif
+            SchematicPreviewLayout layout, int[] pixels) {
+        int size = Math.min(layout.contentWidth(), layout.contentHeight());
+        if (pixels == null || size <= 0) {
+            return false;
+        }
+        if (this.thumbnail == null) {
+            int side = (int) Math.sqrt(pixels.length);
+            NativeImage image = new NativeImage(side, side, false);
+            try {
+                for (int y = 0, i = 0; y < side; y++) {
+                    for (int x = 0; x < side; x++) {
+                        image.setPixel(x, y, pixels[i++]);
+                    }
+                }
+                this.thumbnail = new DynamicTexture(() -> "ListMore schematic thumbnail", image);
+            } catch (RuntimeException failure) {
+                image.close();
+                ListMore.LOGGER.debug("Could not upload schematic thumbnail", failure);
+                return false;
+            }
+        }
+        this.ensureSampler();
+        int x = layout.contentX() + (layout.contentWidth() - size) / 2;
+        int y = layout.contentY() + (layout.contentHeight() - size) / 2;
+        this.blit(context, this.thumbnail.getTextureView(), x, y, size, size, 0.0F, 1.0F);
+        return true;
+    }
+
+    private void blit(
+            //#if MC >= 1.21.11
+            //$$ GuiContext context,
+            //#else
+            GuiGraphics context,
+            //#endif
+            GpuTextureView texture, int x, int y, int width, int height, float v0, float v1) {
         // 将离屏帧缓冲的纹理贴图到 GUI 面板的指定区域
         //#if MC < 1.21.11
         GuiGraphicsAccessor graphics = (GuiGraphicsAccessor) context;
@@ -242,14 +326,12 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
         BlitRenderState blit = new BlitRenderState(
                 RenderPipelines.GUI_TEXTURED,
                 //#if MC >= 1.21.11
-                //$$ TextureSetup.singleTexture(this.target.getColorTextureView(), this.sampler),
+                //$$ TextureSetup.singleTexture(texture, this.sampler),
                 //#else
-                TextureSetup.singleTexture(this.target.getColorTextureView()),
+                TextureSetup.singleTexture(texture),
                 //#endif
                 new Matrix3x2f(context.pose()),
-                layout.contentX(), layout.contentY(),
-                layout.contentX() + layout.contentWidth(), layout.contentY() + layout.contentHeight(),
-                0.0F, 1.0F, 1.0F, 0.0F, 0xFFFFFFFF,
+                x, y, x + width, y + height, 0.0F, 1.0F, v0, v1, 0xFFFFFFFF,
                 //#if MC >= 1.21.11
                 //$$ context.peekLastScissor());
                 //#else
@@ -260,7 +342,6 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
         //#else
         graphics.listmore$getGuiRenderState().submitBlitToCurrentLayer(blit);
         //#endif
-        return true;
     }
 
     private void ensureTarget(int width, int height) {
@@ -278,6 +359,9 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
         } else if (this.target.width != scaledWidth || this.target.height != scaledHeight) {
             this.target.resize(scaledWidth, scaledHeight);
         }
+    }
+
+    private void ensureSampler() {
         //#if MC >= 1.21.11
         //$$ if (this.sampler == null) {
         //$$ 	this.sampler = RenderSystem.getDevice().createSampler(AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE,
@@ -286,67 +370,124 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
         //#endif
     }
 
-    // 初始化增量构建
+    // 客户端世界或方块图集变更时清空网格缓存
+    private void checkRenderContext() {
+        Minecraft minecraft = Minecraft.getInstance();
+        var atlas = minecraft.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
+        if (this.atlasView != atlas || this.meshLevel != minecraft.level) {
+            this.releaseMeshes(false);
+            this.clearCache();
+            this.failed = false;
+            this.atlasView = atlas;
+            this.meshLevel = minecraft.level;
+            //#if MC >= 26.1
+            //$$ this.fluidRenderer = new FluidRenderer(minecraft.getModelManager().getFluidStateModelSet());
+            //$$ this.blockModelRenderer = null;
+            //#endif
+        }
+    }
+
+    // 切回原理图时，复用已上传的网格并接着构建
     private void beginRebuild(SchematicPreviewModel model) {
-        this.closeMeshes();
+        this.releaseMeshes(true);
         this.meshBuildStartedNanos = System.nanoTime();
         this.meshBuildCompleteLogged = false;
-        if (this.world == null) {
-            this.world = new SchematicPreviewWorld(Minecraft.getInstance());
-        }
-        this.world.setModel(model);
-        float centerX = model.size().getX() * 0.5F;
-        float centerY = model.size().getY() * 0.5F;
-        float centerZ = model.size().getZ() * 0.5F;
-        this.pendingSections = new ArrayList<>(model.sections());
-        this.pendingSections.sort(Comparator.comparingDouble(section -> {
-            float dx = section.minX() + 8.0F - centerX;
-            float dy = section.minY() + 8.0F - centerY;
-            float dz = section.minZ() + 8.0F - centerZ;
-            return dx * dx + dy * dy + dz * dz;
-        }));
         this.currentModel = model;
-    }
-
-    private void buildPendingSections(SchematicPreviewModel model) {
-        if (this.nextSection >= this.pendingSections.size()) {
+        this.workerWorld = new SchematicPreviewWorld(this.meshLevel, model, true);
+        var cached = this.cachedMeshes.remove(model);
+        if (cached != null) {
+            this.meshes.addAll(cached.meshes());
+            this.meshBytes = cached.bytes();
+            this.maxSequentialIndices = cached.maxSequentialIndices();
+            this.world = cached.world();
+            this.nextToSchedule = cached.completedSections();
+            this.completedSections = this.nextToSchedule;
             return;
         }
-        // 小模型优先在一帧完成，大模型受数量和时间预算限制以避免卡住 GUI 绘制
-        boolean buildSmallModelImmediately = model.blockCount() <= SMALL_MODEL_MAX_BLOCKS
-                && this.pendingSections.size() <= SMALL_MODEL_MAX_SECTIONS_PER_FRAME;
-        long deadline = System.nanoTime() + (buildSmallModelImmediately
-                ? SMALL_MODEL_BUILD_BUDGET_NANOS : BUILD_BUDGET_NANOS);
-        int maxSections = buildSmallModelImmediately
-                ? SMALL_MODEL_MAX_SECTIONS_PER_FRAME : MAX_SECTIONS_PER_FRAME;
-        int builtThisFrame = 0;
-        do {
-            SchematicPreviewModel.Section section = this.pendingSections.get(this.nextSection);
-            ChunkMesh mesh = this.buildSection(section);
-            if (mesh != null) {
-                this.meshes.add(mesh);
-            }
-            this.nextSection++;
-            builtThisFrame++;
-        } while (this.nextSection < this.pendingSections.size()
-                && builtThisFrame < maxSections && System.nanoTime() < deadline);
+        this.world = new SchematicPreviewWorld(this.meshLevel, model, false);
     }
 
-    // 单个 Section 独立网格化并上传
-    private ChunkMesh buildSection(SchematicPreviewModel.Section section) {
-        SchematicPreviewWorld view = this.world;
+    // 按每帧预算推进网格构建和上传
+    private void buildPendingSections(SchematicPreviewModel model) {
+        long deadline = System.nanoTime() + BUILD_BUDGET_NANOS;
+        long uploaded = 0;
+        this.scheduleSections(model);
+        while (uploaded < UPLOAD_BYTES_PER_FRAME && System.nanoTime() < deadline) {
+            if (this.renderThreadBuild != null) {
+                RenderThreadBuild build = this.renderThreadBuild;
+                int end = Math.min(build.nextIndex + 256, build.states.length);
+                this.world.useDecodedSection(build.section, build.states);
+                try {
+                    this.buildSection(build.section, build.states, this.world, build.geometry, build.nextIndex, end);
+                } finally {
+                    this.world.clearDecodedSection();
+                }
+                build.nextIndex = end;
+                if (end == build.states.length) {
+                    ChunkMesh mesh = build.geometry.upload(build.section);
+                    uploaded += this.addMesh(mesh);
+                    this.renderThreadBuild = null;
+                    this.completedSections++;
+                }
+                continue;
+            }
+            BuildTask task = this.pending.peekFirst();
+            if (task == null || !task.result.isDone()) {
+                break;
+            }
+            this.pending.removeFirst();
+            try (PreparedSection section = task.result.join()) {
+                if (section != null && section.geometry() == null) {
+                    this.renderThreadBuild = new RenderThreadBuild(task.section, section.states(),
+                            new ChunkMeshBuilder(this.sectionAllocators, false));
+                } else {
+                    uploaded += section == null ? 0 : this.addMesh(section.geometry().upload(task.section));
+                    this.completedSections++;
+                }
+            }
+            this.scheduleSections(model);
+        }
+    }
+
+    private long addMesh(ChunkMesh mesh) {
+        if (mesh == null) {
+            return 0;
+        }
+        this.meshes.add(mesh);
+        this.meshOrderDirty = true;
+        for (SectionBuffers layer : mesh.buffers().values()) {
+            if (layer.indexBuffer() == null) {
+                this.maxSequentialIndices = Math.max(this.maxSequentialIndices, layer.indexCount());
+            }
+        }
+        this.meshBytes += mesh.bytes();
+        return mesh.bytes();
+    }
+
+    // 按首屏优先顺序派发任务，并限制待处理数量
+    private void scheduleSections(SchematicPreviewModel model) {
+        while (this.pending.size() < BUILD_WORKERS * 2 && this.nextToSchedule < model.sections().size()) {
+            var task = new BuildTask(model.sections().get(this.nextToSchedule++), this.workerWorld);
+            this.pending.addLast(task);
+        }
+    }
+
+    public boolean isReady() {
+        return this.currentModel != null && this.completedSections == this.currentModel.sections().size()
+                && this.world.blockEntitiesReady();
+    }
+
+    private void buildSection(SchematicPreviewModel.Section section, BlockState[] states,
+                              SchematicPreviewWorld view, ChunkMeshBuilder chunk, int start, int end) {
         //#if MC >= 26.1
         //$$ BlockModelRendererSchematic renderer = this.blockModelRenderer;
         //$$ if (renderer == null) {
-        //$$ 	renderer = new BlockModelRendererSchematic();
-        //$$ 	this.blockModelRenderer = renderer;
+        //$$     renderer = new BlockModelRendererSchematic();
+        //$$     this.blockModelRenderer = renderer;
         //$$ }
         //$$ renderer.enableCache();
-        //#endif
-        //#if MC >= 26.1
         //$$ ModelManager modelManager = Minecraft.getInstance().getModelManager();
         //#endif
-        ChunkMeshBuilder chunk = new ChunkMeshBuilder(this.sectionAllocators);
         BlockPos.MutableBlockPos position = new BlockPos.MutableBlockPos();
         //#if MC < 26.1
         PoseStack pose = new PoseStack();
@@ -361,8 +502,8 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
         int sectionMinY = section.minY();
         int sectionMinZ = section.minZ();
         try {
-            for (int index = 0; index < 4096; index++) {
-                BlockState state = section.stateAtIndex(index);
+            for (int index = start; index < end; index++) {
+                BlockState state = states[index];
                 if (state == null) {
                     continue;
                 }
@@ -412,7 +553,6 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
             //$$ renderer.disableCache();
             //#endif
         }
-        return chunk.build(new ChunkPos(section.sectionX(), section.sectionZ()), section.minY() + 8.0F);
     }
 
     // 设置相机、投影矩阵和全局 Uniform，然后将所有网格渲染到离屏帧缓冲
@@ -531,9 +671,14 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
     // 按距离排序所有网格，为每个网格构建 Transform/SectionInfo Uniform，然后分不透明/半透明两层渲染
     private void renderMeshes(Vector3f camera) {
         var atlas = Minecraft.getInstance().getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
-        List<ChunkMesh> orderedMeshes = new ArrayList<>(this.meshes);
-        // 按距离降序排列（远的先画），负号使 Comparator 从大到小
-        orderedMeshes.sort(Comparator.comparingDouble(mesh -> -mesh.distanceTo(camera)));
+        List<ChunkMesh> orderedMeshes = this.sortedMeshes;
+        if (this.meshOrderDirty || !this.sortCamera.equals(camera)) {
+            orderedMeshes.clear();
+            orderedMeshes.addAll(this.meshes);
+            orderedMeshes.sort(Comparator.comparingDouble(mesh -> -mesh.distanceTo(camera)));
+            this.sortCamera.set(camera);
+            this.meshOrderDirty = false;
+        }
         //#if MC >= 26.3
         //$$ DynamicGpuData.ChunkSectionInfo[] sections = new DynamicGpuData.ChunkSectionInfo[orderedMeshes.size()];
         //$$ for (int i = 0; i < orderedMeshes.size(); i++) {
@@ -581,16 +726,8 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
                 //#endif
         );
         // 找出所有网格中最大的顺序索引需求，确保共享缓冲区足够大
-        int maxSequentialIndices = 0;
-        for (ChunkMesh chunk : orderedMeshes) {
-            for (SectionBuffers mesh : chunk.buffers().values()) {
-                if (mesh.indexBuffer() == null) {
-                    maxSequentialIndices = Math.max(maxSequentialIndices, mesh.indexCount());
-                }
-            }
-        }
-        GpuBuffer sharedIndex = maxSequentialIndices == 0 ? null : sequential.getBuffer(maxSequentialIndices);
-        IndexType sharedIndexType = maxSequentialIndices == 0 ? null : sequential.type();
+        GpuBuffer sharedIndex = this.maxSequentialIndices == 0 ? null : sequential.getBuffer(this.maxSequentialIndices);
+        IndexType sharedIndexType = this.maxSequentialIndices == 0 ? null : sequential.type();
         // 先画不透明层，再按远到近绘制半透明层
         //#if MC >= 26.3
         //$$ this.renderLayerGroup(orderedMeshes, sectionUniforms, atlas, sharedIndex, sharedIndexType,
@@ -695,11 +832,43 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
         }
     }
 
-    private void closeMeshes() {
-        this.meshes.forEach(ChunkMesh::close);
+    // 取消未完成的构建，按需缓存已上传的网格和进度
+    private void releaseMeshes(boolean cache) {
+        this.pending.forEach(BuildTask::cancel);
+        this.pending.clear();
+        if (this.renderThreadBuild != null) {
+            this.renderThreadBuild.geometry.discard();
+            this.renderThreadBuild = null;
+        }
+        if (cache && !this.failed && !this.meshes.isEmpty() && this.meshBytes <= GPU_CACHE_BYTES) {
+            this.cachedMeshes.put(this.currentModel, new CachedMeshes(List.copyOf(this.meshes), this.world,
+                    this.meshBytes, this.completedSections, this.maxSequentialIndices));
+            long retained = this.cachedMeshes.values().stream().mapToLong(CachedMeshes::bytes).sum();
+            var oldest = this.cachedMeshes.values().iterator();
+            while (retained > GPU_CACHE_BYTES || this.cachedMeshes.size() > 8) {
+                CachedMeshes evicted = oldest.next();
+                retained -= evicted.bytes();
+                evicted.meshes().forEach(ChunkMesh::close);
+                oldest.remove();
+            }
+        } else {
+            this.meshes.forEach(ChunkMesh::close);
+        }
         this.meshes.clear();
-        this.pendingSections = List.of();
-        this.nextSection = 0;
+        this.sortedMeshes.clear();
+        this.meshOrderDirty = true;
+        this.maxSequentialIndices = 0;
+        this.meshBytes = 0;
+        this.nextToSchedule = 0;
+        this.completedSections = 0;
+        this.currentModel = null;
+        this.world = null;
+        this.workerWorld = null;
+    }
+
+    private void clearCache() {
+        this.cachedMeshes.values().forEach(entry -> entry.meshes().forEach(ChunkMesh::close));
+        this.cachedMeshes.clear();
     }
 
     // Block entities must remain outside the section meshes: their renderers are dynamic.
@@ -968,12 +1137,15 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
     }
 
     public void clearModel() {
-        // 仅释放与当前快照关联的网格，离屏目标和通用 Uniform 留给下一次预览复用
-        this.closeMeshes();
-        this.currentModel = null;
+        this.releaseMeshes(true);
+        this.closeThumbnail();
         this.failed = false;
-        if (this.world != null) {
-            this.world.setModel(null);
+    }
+
+    private void closeThumbnail() {
+        if (this.thumbnail != null) {
+            this.thumbnail.close();
+            this.thumbnail = null;
         }
     }
 
@@ -981,7 +1153,103 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
         return this.failed;
     }
 
-    // 快照变化时重建 GPU 缓冲区
+    private record CachedMeshes(List<ChunkMesh> meshes, SchematicPreviewWorld world, long bytes,
+                                int completedSections, int maxSequentialIndices) {
+    }
+
+    private static final class RenderThreadBuild {
+        private final SchematicPreviewModel.Section section;
+        private final BlockState[] states;
+        private final ChunkMeshBuilder geometry;
+        private int nextIndex;
+
+        private RenderThreadBuild(SchematicPreviewModel.Section section, BlockState[] states, ChunkMeshBuilder geometry) {
+            this.section = section;
+            this.states = states;
+            this.geometry = geometry;
+        }
+    }
+
+    private final class BuildTask {
+        private final SchematicPreviewModel.Section section;
+        private final CompletableFuture<PreparedSection> result = new CompletableFuture<>();
+        private final FutureTask<Void> worker;
+
+        private BuildTask(SchematicPreviewModel.Section section, SchematicPreviewWorld view) {
+            this.section = section;
+            this.worker = new FutureTask<>(() -> {
+                try {
+                    this.result.complete(SchematicPreviewRenderer.this.prepareSection(section, view));
+                } catch (Throwable failure) {
+                    this.result.completeExceptionally(failure);
+                    if (failure instanceof Error error) {
+                        throw error;
+                    }
+                }
+            }, null);
+            BUILD_EXECUTOR.execute(this.worker);
+        }
+
+        private void cancel() {
+            this.worker.cancel(true);
+            BUILD_EXECUTOR.remove(this.worker);
+            this.result.thenAccept(section -> {
+                if (section != null) {
+                    section.close();
+                }
+            });
+        }
+    }
+
+    // 在后台解码 Section，并尝试为兼容的方块生成网格
+    private PreparedSection prepareSection(SchematicPreviewModel.Section section, SchematicPreviewWorld view) {
+        BlockState[] states = new BlockState[4096];
+        if (!section.decode(states)) {
+            return null;
+        }
+        //#if MC < 26.1
+        // Vanilla block geometry uses the same dispatcher as the chunk compiler. Fluid hooks and
+        // mod block renderers may need live client state, so leave those sections to the render thread.
+        for (BlockState state : states) {
+            if (state != null && (!state.getFluidState().isEmpty()
+                    || !BuiltInRegistries.BLOCK.getKey(state.getBlock()).getNamespace().equals("minecraft"))) {
+                return new PreparedSection(states, null);
+            }
+        }
+        var geometry = new ChunkMeshBuilder(new EnumMap<>(ChunkSectionLayer.class), true);
+        view.useDecodedSection(section, states);
+        try {
+            for (int i = 0; i < states.length; i += 256) {
+                if (Thread.currentThread().isInterrupted()) {
+                    geometry.close();
+                    return null;
+                }
+                this.buildSection(section, states, view, geometry, i, i + 256);
+            }
+            return new PreparedSection(null, geometry);
+        } catch (RuntimeException failure) {
+            geometry.close();
+            return new PreparedSection(states, null);
+        } catch (Error failure) {
+            geometry.close();
+            throw failure;
+        } finally {
+            view.clearDecodedSection();
+        }
+        //#else
+        //$$ return new PreparedSection(states, null);
+        //#endif
+    }
+
+    private record PreparedSection(BlockState[] states, ChunkMeshBuilder geometry) implements AutoCloseable {
+        @Override
+        public void close() {
+            if (this.geometry != null) {
+                this.geometry.close();
+            }
+        }
+    }
+
     private record SectionBuffers(GpuBuffer vertexBuffer, GpuBuffer indexBuffer, int indexCount,
                                   IndexType indexType) implements AutoCloseable {
         @Override
@@ -994,17 +1262,20 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
     }
 
     // 每个区块的网格构建器，按 ChunkSectionLayer 分组管理 BufferBuilder
-    private static final class ChunkMeshBuilder {
+    private static final class ChunkMeshBuilder implements AutoCloseable {
         private final Map<ChunkSectionLayer, ByteBufferBuilder> allocators;
         private final Map<ChunkSectionLayer, BufferBuilder> builders = new EnumMap<>(ChunkSectionLayer.class);
+        private final boolean worker;
 
-        private ChunkMeshBuilder(Map<ChunkSectionLayer, ByteBufferBuilder> allocators) {
+        private ChunkMeshBuilder(Map<ChunkSectionLayer, ByteBufferBuilder> allocators, boolean worker) {
             this.allocators = allocators;
+            this.worker = worker;
         }
 
         private BufferBuilder builder(ChunkSectionLayer layer) {
             return this.builders.computeIfAbsent(layer, ignored -> new BufferBuilder(
-                    this.allocators.computeIfAbsent(layer, unused -> new ByteBufferBuilder(4096)),
+                    this.allocators.computeIfAbsent(layer, unused -> this.worker
+                            ? new ByteBufferBuilder(4096, MAX_WORKER_LAYER_BYTES) : new ByteBufferBuilder(4096)),
                     //#if MC >= 26.3
                     //$$ layer.pipeline(false).getPrimitiveTopology(), layer.vertexFormat()
                     //#elseif MC >= 26.2
@@ -1017,8 +1288,9 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
 
         // 将 BufferBuilder 中的网格数据上传到 GPU，创建顶点和索引缓冲区
         // 返回包含各渲染层 GPU 缓冲区的 ChunkMesh
-        private ChunkMesh build(ChunkPos position, float centerY) {
+        private ChunkMesh upload(SchematicPreviewModel.Section section) {
             Map<ChunkSectionLayer, SectionBuffers> buffers = new EnumMap<>(ChunkSectionLayer.class);
+            long bytes = 0;
             try {
                 for (Map.Entry<ChunkSectionLayer, BufferBuilder> entry : this.builders.entrySet()) {
                     // MeshData 上传完成后立即关闭
@@ -1026,6 +1298,10 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
                     try (MeshData mesh = entry.getValue().build()) {
                         if (mesh == null) {
                             continue;
+                        }
+                        bytes += mesh.vertexBuffer().remaining();
+                        if (mesh.indexBuffer() != null) {
+                            bytes += mesh.indexBuffer().remaining();
                         }
                         GpuBuffer vertex = RenderSystem.getDevice().createBuffer(
                                 () -> "ListMore preview vertex buffer",
@@ -1046,7 +1322,8 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
                         }
                     }
                 }
-                return buffers.isEmpty() ? null : new ChunkMesh(position, centerY, buffers);
+                return buffers.isEmpty() ? null : new ChunkMesh(new ChunkPos(section.sectionX(), section.sectionZ()),
+                        section.minY() + 8.0F, buffers, bytes);
             } catch (RuntimeException | Error failure) {
                 buffers.values().forEach(SectionBuffers::close);
                 throw failure;
@@ -1063,11 +1340,18 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
             }
         }
 
+        @Override
+        public void close() {
+            this.builders.clear();
+            this.allocators.values().forEach(ByteBufferBuilder::close);
+            this.allocators.clear();
+        }
+
     }
 
     // 一个 Section 的 GPU 网格数据
     private record ChunkMesh(ChunkPos chunk, float centerY,
-                             Map<ChunkSectionLayer, SectionBuffers> buffers) implements AutoCloseable {
+                             Map<ChunkSectionLayer, SectionBuffers> buffers, long bytes) implements AutoCloseable {
         // 计算 Section 中心到相机的三维距离平方，用于远到近的排序
         private double distanceTo(Vector3f camera) {
             float x = this.chunk.getMinBlockX() + 8.0F;
@@ -1099,8 +1383,11 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
 
     @Override
     public void close() {
-        this.clearModel();
-        this.world = null;
+        this.releaseMeshes(false);
+        this.clearCache();
+        this.closeThumbnail();
+        this.atlasView = null;
+        this.meshLevel = null;
         //#if MC >= 1.21.10
         //$$ if (this.blockEntityFeatureDispatcher != null) {
         //$$ 	this.blockEntityFeatureDispatcher.close();
