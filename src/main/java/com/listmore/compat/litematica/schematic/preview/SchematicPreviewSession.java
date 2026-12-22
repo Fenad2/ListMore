@@ -1,11 +1,12 @@
 package com.listmore.compat.litematica.schematic.preview;
 
 import com.listmore.ListMore;
+import com.listmore.compat.litematica.schematic.preview.SchematicPreviewLoader.FileCheck;
 import com.listmore.compat.litematica.schematic.preview.SchematicPreviewLoader.FileStamp;
 import com.listmore.compat.litematica.schematic.preview.SchematicPreviewLoader.LoadRequest;
 import com.listmore.compat.litematica.schematic.preview.SchematicPreviewLoader.SchematicInfo;
 import com.listmore.compat.litematica.schematic.preview.model.SchematicPreviewModel;
-import com.listmore.compat.litematica.schematic.preview.render.SchematicPreviewRenderManager;
+import com.listmore.compat.litematica.schematic.preview.render.SchematicPreviewRenderer;
 
 import java.nio.file.Path;
 import java.util.concurrent.CancellationException;
@@ -16,13 +17,15 @@ import java.util.concurrent.CompletionException;
 public final class SchematicPreviewSession {
     private static final long FILE_CHECK_INTERVAL_NANOS = 1_000_000_000L;
     private final SchematicPreviewTransform transform = new SchematicPreviewTransform();
-    private final SchematicPreviewRenderManager renderer = new SchematicPreviewRenderManager();
+    private final SchematicPreviewRenderer renderer = new SchematicPreviewRenderer();
     private Path file;
+    private Path selectedPath;
     private FileStamp fileStamp;
-    private CompletableFuture<FileStamp> fileCheck;
+    private CompletableFuture<FileCheck> fileCheck;
     private long nextFileCheckNanos;
     private long loadStartedNanos;
     private boolean firstFrameReported;
+    private boolean completeReported;
     private LoadRequest loadRequest;
     private SchematicInfo info;
     private SchematicPreviewModel model;
@@ -33,7 +36,7 @@ public final class SchematicPreviewSession {
         return this.transform;
     }
 
-    public SchematicPreviewRenderManager renderer() {
+    public SchematicPreviewRenderer renderer() {
         return this.renderer;
     }
 
@@ -53,8 +56,9 @@ public final class SchematicPreviewSession {
         return this.loadFailure != null;
     }
 
+    // 切换选中文件时立即安排后台检查
     public void setFile(Path file) {
-        if (this.closed) {
+        if (this.closed || file.equals(this.selectedPath)) {
             return;
         }
         Path normalizedFile = file.toAbsolutePath().normalize();
@@ -64,6 +68,7 @@ public final class SchematicPreviewSession {
             this.transform.reset();
             this.startFileCheck(System.nanoTime());
         }
+        this.selectedPath = file;
     }
 
     public void clear() {
@@ -71,10 +76,13 @@ public final class SchematicPreviewSession {
             return;
         }
         if (this.fileCheck != null) {
-            this.fileCheck.cancel(false);
+            if (!this.fileCheck.cancel(false)) {
+                this.fileCheck.thenAccept(FileCheck::discard);
+            }
             this.fileCheck = null;
         }
         this.file = null;
+        this.selectedPath = null;
         this.fileStamp = null;
         this.clearPreview();
     }
@@ -85,9 +93,11 @@ public final class SchematicPreviewSession {
         this.model = null;
         this.loadFailure = null;
         this.firstFrameReported = false;
+        this.completeReported = false;
         this.renderer.clearModel();
     }
 
+    // 界面线程只接收已就绪的元数据和模型，并定期检查文件变化
     public void update() {
         if (this.file == null || this.closed) {
             return;
@@ -114,7 +124,6 @@ public final class SchematicPreviewSession {
             if (this.loadRequest.modelFuture().isDone()) {
                 this.model = this.loadRequest.modelFuture().join();
                 this.releaseLoad();
-                this.renderer.modelChanged();
                 ListMore.LOGGER.debug("Schematic preview model ready for {} after {} ms",
                         this.file.getFileName(), this.elapsedMillis());
             }
@@ -127,18 +136,18 @@ public final class SchematicPreviewSession {
 
     private void startFileCheck(long now) {
         this.nextFileCheckNanos = now + FILE_CHECK_INTERVAL_NANOS;
-        this.fileCheck = SchematicPreviewLoader.checkFile(this.file);
+        this.fileCheck = SchematicPreviewLoader.checkFile(this.file, this.fileStamp);
         if (this.fileStamp == null) {
             this.loadStartedNanos = now;
         }
     }
 
     private void consumeFileCheck() {
-        CompletableFuture<FileStamp> check = this.fileCheck;
+        CompletableFuture<FileCheck> check = this.fileCheck;
         this.fileCheck = null;
-        FileStamp stamp;
+        FileCheck checked;
         try {
-            stamp = check.join();
+            checked = check.join();
         } catch (CompletionException exception) {
             if (this.fileStamp != null) {
                 this.clearPreview();
@@ -147,7 +156,7 @@ public final class SchematicPreviewSession {
             this.loadFailure = exception.getCause();
             return;
         }
-        if (stamp.equals(this.fileStamp)) {
+        if (checked.request() == null) {
             return;
         }
         if (this.fileStamp != null) {
@@ -155,9 +164,9 @@ public final class SchematicPreviewSession {
             this.transform.reset();
             this.loadStartedNanos = this.nextFileCheckNanos - FILE_CHECK_INTERVAL_NANOS;
         }
-        this.fileStamp = stamp;
+        this.fileStamp = checked.stamp();
         this.loadFailure = null;
-        this.loadRequest = SchematicPreviewLoader.load(this.file, stamp);
+        this.loadRequest = checked.request();
     }
 
     private void releaseLoad() {
@@ -167,13 +176,18 @@ public final class SchematicPreviewSession {
         }
     }
 
+    // 记录首帧提交与预览全部就绪的耗时
     public void previewRendered() {
-        if (this.firstFrameReported) {
-            return;
+        if (!this.firstFrameReported) {
+            this.firstFrameReported = true;
+            ListMore.LOGGER.debug("Schematic preview first frame submitted for {} after {} ms",
+                    this.file.getFileName(), this.elapsedMillis());
         }
-        this.firstFrameReported = true;
-        ListMore.LOGGER.debug("Schematic preview first frame submitted for {} after {} ms",
-                this.file.getFileName(), this.elapsedMillis());
+        if (!this.completeReported && this.renderer.isReady()) {
+            this.completeReported = true;
+            ListMore.LOGGER.debug("Schematic preview complete for {} after {} ms",
+                    this.file.getFileName(), this.elapsedMillis());
+        }
     }
 
     private double elapsedMillis() {

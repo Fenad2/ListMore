@@ -3,6 +3,14 @@ import groovy.json.JsonSlurper
 pluginManagement {
 	repositories {
 		maven {
+			name = 'Fallen-Breath JitPack Mirror'
+			url = 'https://maven.fallenbreath.me/jitpack'
+			content {
+				includeGroupAndSubgroups('com.github.Fallen-Breath')
+			}
+		}
+
+		maven {
 			name = 'BMCLAPI Fabric Mirror'
 			url = 'https://bmclapi2.bangbang93.com/maven/'
 		}
@@ -25,7 +33,7 @@ pluginManagement {
 	resolutionStrategy {
 		eachPlugin {
 			if (requested.id.id == 'com.replaymod.preprocess') {
-				useModule("com.github.Fallen-Breath:preprocessor:${requested.version}")
+				useModule("com.github.Fallen-Breath.preprocessor:preprocessor:${requested.version}")
 			}
 		}
 	}

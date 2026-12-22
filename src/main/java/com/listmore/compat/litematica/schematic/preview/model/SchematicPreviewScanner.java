@@ -1,329 +1,297 @@
 package com.listmore.compat.litematica.schematic.preview.model;
 
+import fi.dy.masa.litematica.schematic.LitematicaSchematic;
+import fi.dy.masa.litematica.schematic.container.LitematicaBitArray;
+import fi.dy.masa.litematica.selection.Box;
+//#if MC >= 26.2
+//$$ import fi.dy.masa.malilib.util.data.tag.CompoundData;
+//$$ import fi.dy.masa.malilib.util.data.tag.converter.DataConverterNbt;
+//#endif
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Vec3i;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.world.level.block.state.BlockState;
+
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorCompletionService;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
-import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
-import fi.dy.masa.litematica.schematic.LitematicaSchematic;
-import fi.dy.masa.litematica.schematic.container.ILitematicaBlockStatePalette;
-import fi.dy.masa.litematica.schematic.container.LitematicaBitArray;
-import fi.dy.masa.litematica.schematic.container.LitematicaBlockStateContainer;
-import fi.dy.masa.litematica.selection.Box;
-import net.minecraft.core.BlockPos;
-import net.minecraft.core.Vec3i;
-import net.minecraft.world.level.block.state.BlockState;
-
-// 将 Litematica 数据按 16^3 Section 扫描并合并为预览模型。
+// Index compressed region containers. Decode block states only when a section is built or queried.
 public final class SchematicPreviewScanner {
-    private static final int SECTION_SIZE = 16;
-    private static final int SECTION_VOLUME = SECTION_SIZE * SECTION_SIZE * SECTION_SIZE;
-    private static final int TASKS_PER_WORKER = 2;
-    private static final int MIN_PARALLEL_SECTIONS = 8;
-    private static final long SERIAL_SCAN_VOLUME_THRESHOLD = (long) SECTION_VOLUME * MIN_PARALLEL_SECTIONS;
-
     private SchematicPreviewScanner() {
     }
 
-    public static SchematicPreviewModel scan(LitematicaSchematic schematic, ExecutorService executor,
-                                             int workerCount, BooleanSupplier cancelled) {
-        List<RegionSource> regions = collectRegions(schematic);
-        if (regions.isEmpty()) {
-            return SchematicPreviewModel.empty();
-        }
-
-        Bounds bounds = findBounds(regions);
-        Map<Long, SectionData> mergedSections = new LinkedHashMap<>();
-        Map<BlockPos, String> blockEntities = new LinkedHashMap<>();
-        for (RegionSource region : regions) {
-            checkCancelled(cancelled);
-            scanRegion(region.relativeTo(bounds.minX(), bounds.minY(), bounds.minZ()), executor,
-                    Math.max(1, workerCount), cancelled, mergedSections);
-            collectBlockEntities(region.relativeTo(bounds.minX(), bounds.minY(), bounds.minZ()), blockEntities,
-                    cancelled);
-        }
-
-        Map<Long, SchematicPreviewModel.Section> sections = new LinkedHashMap<>(capacityFor(mergedSections.size()));
-        mergedSections.forEach((position, data) -> sections.put(position,
-                new SchematicPreviewModel.Section(data.sectionX(), data.sectionY(), data.sectionZ(), data.states())));
-        Vec3i size = new Vec3i(bounds.maxXExclusive() - bounds.minX(),
-                bounds.maxYExclusive() - bounds.minY(), bounds.maxZExclusive() - bounds.minZ());
-        return new SchematicPreviewModel(size, new SchematicPreviewSectionStorage(sections), blockEntities);
-    }
-
-    private static List<RegionSource> collectRegions(LitematicaSchematic schematic) {
-        List<RegionSource> regions = new ArrayList<>();
+    // 把原理图区域映射到 Section，供后续按需解码
+    public static SchematicPreviewModel index(LitematicaSchematic schematic, long fileBytes, long thumbnailBytes) {
+        var regions = new ArrayList<RegionSource>();
+        int minX = Integer.MAX_VALUE;
+        int minY = Integer.MAX_VALUE;
+        int minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE;
+        int maxY = Integer.MIN_VALUE;
+        int maxZ = Integer.MIN_VALUE;
         for (Map.Entry<String, Box> entry : schematic.getAreas().entrySet()) {
-            LitematicaBlockStateContainer container = schematic.getSubRegionContainer(entry.getKey());
+            checkCancelled();
+            var container = schematic.getSubRegionContainer(entry.getKey());
             BlockPos first = entry.getValue().getPos1();
             BlockPos second = entry.getValue().getPos2();
             if (container == null || first == null || second == null) {
                 continue;
             }
             Vec3i size = container.getSize();
-            Map<?, ?> blockEntities = schematic.getBlockEntityMapForRegion(entry.getKey());
-            regions.add(new RegionSource(
-                    Math.min(first.getX(), second.getX()), Math.min(first.getY(), second.getY()),
-                    Math.min(first.getZ(), second.getZ()), size.getX(), size.getY(), size.getZ(),
-                    container.getArray(), readPalette(container.getPalette()),
-                    blockEntities == null ? Map.of() : blockEntities));
-        }
-        return regions;
-    }
-
-    private static Bounds findBounds(List<RegionSource> regions) {
-        int minX = Integer.MAX_VALUE;
-        int minY = Integer.MAX_VALUE;
-        int minZ = Integer.MAX_VALUE;
-        int maxXExclusive = Integer.MIN_VALUE;
-        int maxYExclusive = Integer.MIN_VALUE;
-        int maxZExclusive = Integer.MIN_VALUE;
-        for (RegionSource region : regions) {
-            minX = Math.min(minX, region.originX());
-            minY = Math.min(minY, region.originY());
-            minZ = Math.min(minZ, region.originZ());
-            maxXExclusive = Math.max(maxXExclusive, region.originX() + region.sizeX());
-            maxYExclusive = Math.max(maxYExclusive, region.originY() + region.sizeY());
-            maxZExclusive = Math.max(maxZExclusive, region.originZ() + region.sizeZ());
-        }
-        return new Bounds(minX, minY, minZ, maxXExclusive, maxYExclusive, maxZExclusive);
-    }
-
-    private static BlockState[] readPalette(ILitematicaBlockStatePalette palette) {
-        BlockState[] states = new BlockState[palette.getPaletteSize()];
-        for (int id = 0; id < states.length; id++) {
-            BlockState state = palette.getBlockState(id);
-            states[id] = state == null || state.isAir() ? null : state;
-        }
-        return states;
-    }
-
-    private static void collectBlockEntities(RegionSource region, Map<BlockPos, String> blockEntities,
-                                             BooleanSupplier cancelled) {
-        int checked = 0;
-        for (Map.Entry<?, ?> entry : region.blockEntities().entrySet()) {
-            if ((checked++ & 255) == 0) {
-                checkCancelled(cancelled);
-            }
-            if (!(entry.getKey() instanceof BlockPos position) || entry.getValue() == null) {
-                continue;
-            }
-            if (position.getX() < 0 || position.getY() < 0 || position.getZ() < 0
-                    || position.getX() >= region.sizeX() || position.getY() >= region.sizeY()
-                    || position.getZ() >= region.sizeZ()) {
-                continue;
-            }
-            BlockPos previewPosition = position.offset(region.originX(), region.originY(), region.originZ());
-            // NBT's SNBT output is an immutable cross-thread snapshot across all supported mappings.
-            blockEntities.putIfAbsent(previewPosition.immutable(), entry.getValue().toString());
-        }
-    }
-
-    private static void scanRegion(RegionSource region, ExecutorService executor, int workerCount,
-                                   BooleanSupplier cancelled, Map<Long, SectionData> mergedSections) {
-        SectionCursor cursor = new SectionCursor(region);
-        if (workerCount <= 1 || cursor.sectionCount() < MIN_PARALLEL_SECTIONS
-                || region.volume() <= SERIAL_SCAN_VOLUME_THRESHOLD) {
-            scanRegionSerial(region, cursor, cancelled, mergedSections);
-            return;
-        }
-
-        // 只维持有限数量的在途任务
-        // 完成顺序无需稳定，合并会按 Section 坐标处理重叠区域
-        ExecutorCompletionService<SectionData> completion = new ExecutorCompletionService<>(executor);
-        List<Future<SectionData>> submitted = new ArrayList<>();
-        int taskLimit = Math.max(1, workerCount * TASKS_PER_WORKER);
-        int inFlight = 0;
-        try {
-            while (cursor.hasNext() && inFlight < taskLimit) {
-                submitted.add(submitSection(completion, region, cursor.next(), cancelled));
-                inFlight++;
-            }
-            while (inFlight > 0) {
-                checkCancelled(cancelled);
-                mergeSection(completion.take().get(), mergedSections);
-                inFlight--;
-                if (cursor.hasNext()) {
-                    submitted.add(submitSection(completion, region, cursor.next(), cancelled));
-                    inFlight++;
+            int x = Math.min(first.getX(), second.getX());
+            int y = Math.min(first.getY(), second.getY());
+            int z = Math.min(first.getZ(), second.getZ());
+            minX = Math.min(minX, x);
+            minY = Math.min(minY, y);
+            minZ = Math.min(minZ, z);
+            maxX = Math.max(maxX, x + size.getX());
+            maxY = Math.max(maxY, y + size.getY());
+            maxZ = Math.max(maxZ, z + size.getZ());
+            var palette = container.getPalette();
+            BlockState[] states = new BlockState[palette.getPaletteSize()];
+            boolean nonempty = false;
+            for (int id = 0; id < states.length; id++) {
+                BlockState state = palette.getBlockState(id);
+                if (state != null && !state.isAir()) {
+                    states[id] = state;
+                    nonempty = true;
                 }
             }
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-            throw new CancellationException("Schematic preview scan interrupted");
-        } catch (ExecutionException exception) {
-            throw propagate(exception.getCause());
-        } finally {
-            submitted.forEach(future -> future.cancel(true));
+            Map<?, ?> entities = schematic.getBlockEntityMapForRegion(entry.getKey());
+            regions.add(new RegionSource(x, y, z, size, nonempty ? container.getArray() : null,
+                    states, entities == null ? Map.of() : entities));
         }
-    }
-
-    private static Future<SectionData> submitSection(ExecutorCompletionService<SectionData> completion,
-                                                     RegionSource region, SectionCoordinates coordinates, BooleanSupplier cancelled) {
-        return completion.submit(() -> scanSection(region, coordinates.x(), coordinates.y(), coordinates.z(), cancelled));
-    }
-
-    private static void scanRegionSerial(RegionSource region, SectionCursor cursor, BooleanSupplier cancelled,
-                                         Map<Long, SectionData> mergedSections) {
-        while (cursor.hasNext()) {
-            checkCancelled(cancelled);
-            SectionCoordinates coordinates = cursor.next();
-            mergeSection(scanSection(region, coordinates.x(), coordinates.y(), coordinates.z(), cancelled),
-                    mergedSections);
-        }
-    }
-
-    private static void mergeSection(SectionData scanned, Map<Long, SectionData> mergedSections) {
-        if (scanned.states() == null) {
-            return;
-        }
-        long key = SchematicPreviewSectionStorage.packPosition(
-                scanned.sectionX(), scanned.sectionY(), scanned.sectionZ());
-        SectionData target = mergedSections.get(key);
-        if (target == null) {
-            mergedSections.put(key, scanned);
-            return;
-        }
-        for (int index = 0; index < SECTION_VOLUME; index++) {
-            if (target.states()[index] == null && scanned.states()[index] != null) {
-                target.states()[index] = scanned.states()[index];
+        var sections = new Long2ObjectOpenHashMap<SchematicPreviewModel.Section>();
+        var entities = new LinkedHashMap<BlockPos, Supplier<CompoundTag>>();
+        long estimatedBytes = fileBytes + thumbnailBytes;
+        for (RegionSource original : regions) {
+            checkCancelled();
+            // Only the compressed storage and palette are retained by the indexed sections.
+            RegionSource region = new RegionSource(original.x - minX, original.y - minY, original.z - minZ,
+                    original.size, original.storage, original.palette, Map.of());
+            collectBlockEntities(region, original.entities, entities);
+            if (region.storage != null) {
+                indexSections(region, sections);
+                estimatedBytes += (long) region.storage.getBackingLongArray().length * Long.BYTES
+                        + (long) region.palette.length * Long.BYTES;
             }
         }
+        Vec3i size = regions.isEmpty() ? BlockPos.ZERO : new Vec3i(maxX - minX, maxY - minY, maxZ - minZ);
+        List<SchematicPreviewModel.Section> ordered = prioritize(sections, size);
+        return new SchematicPreviewModel(size, sections, ordered, entities,
+                estimatedBytes + (long) sections.size() * 128 + (long) entities.size() * 256);
     }
 
-    private static SectionData scanSection(RegionSource region, int sectionX, int sectionY, int sectionZ,
-                                           BooleanSupplier cancelled) {
-        int sectionMinX = sectionX << 4;
-        int sectionMinY = sectionY << 4;
-        int sectionMinZ = sectionZ << 4;
-        int minX = Math.max(sectionMinX, region.originX());
-        int minY = Math.max(sectionMinY, region.originY());
-        int minZ = Math.max(sectionMinZ, region.originZ());
-        int maxX = Math.min(sectionMinX + SECTION_SIZE, region.originX() + region.sizeX());
-        int maxY = Math.min(sectionMinY + SECTION_SIZE, region.originY() + region.sizeY());
-        int maxZ = Math.min(sectionMinZ + SECTION_SIZE, region.originZ() + region.sizeZ());
-        BlockState[] states = null;
-        int checked = 0;
-        int sizeLayer = region.sizeX() * region.sizeZ();
-
-        for (int y = minY; y < maxY; y++) {
-            int localY = y - region.originY();
-            for (int z = minZ; z < maxZ; z++) {
-                int localZ = z - region.originZ();
-                long storageIndex = (long) localY * sizeLayer + (long) localZ * region.sizeX()
-                        + minX - region.originX();
-                for (int x = minX; x < maxX; x++, storageIndex++) {
-                    if ((checked++ & 255) == 0) {
-                        checkCancelled(cancelled);
-                    }
-                    int paletteId = region.storage().getAt(storageIndex);
-                    if (paletteId < 0 || paletteId >= region.palette().length) {
-                        continue;
-                    }
-                    BlockState state = region.palette()[paletteId];
-                    if (state == null) {
-                        continue;
-                    }
-                    if (states == null) {
-                        states = new BlockState[SECTION_VOLUME];
-                    }
-                    // Section 内固定为 16 x 16 x 16，索引布局由 Model 和 Renderer 共同使用。
-                    states[SchematicPreviewModel.localIndex(x & 15, y & 15, z & 15)] = state;
+    private static void indexSections(RegionSource region, Long2ObjectOpenHashMap<SchematicPreviewModel.Section> sections) {
+        if (indexSparseSections(region, sections)) {
+            return;
+        }
+        int endX = (region.x + region.size.getX() - 1) >> 4;
+        int endY = (region.y + region.size.getY() - 1) >> 4;
+        int endZ = (region.z + region.size.getZ() - 1) >> 4;
+        for (int y = region.y >> 4; y <= endY; y++) {
+            for (int z = region.z >> 4; z <= endZ; z++) {
+                checkCancelled();
+                for (int x = region.x >> 4; x <= endX; x++) {
+                    addSection(region, sections, x, y, z);
                 }
             }
         }
-        return new SectionData(sectionX, sectionY, sectionZ, states);
     }
 
-    private static RuntimeException propagate(Throwable cause) {
-        if (cause instanceof CancellationException cancellation) {
-            return cancellation;
+    // 跳过稀疏区域中全为空气的数据段，缩小候选 Section 范围
+    private static boolean indexSparseSections(RegionSource region,
+                                               Long2ObjectOpenHashMap<SchematicPreviewModel.Section> sections) {
+        long volume = (long) region.size.getX() * region.size.getY() * region.size.getZ();
+        long[] packed = region.storage.getBackingLongArray();
+        if (volume < 4096 || region.palette[0] != null || packed.length == 0
+                || (region.x + region.size.getX() - 1) >> 4 > 0x1FFFFF
+                || (region.y + region.size.getY() - 1) >> 4 > 0x1FFFFF
+                || (region.z + region.size.getZ() - 1) >> 4 > 0x1FFFFF) {
+            return false;
         }
-        if (cause instanceof RuntimeException runtime) {
-            return runtime;
+        // Litematica packs all entries contiguously, padding the final long by less than 64 bits.
+        int bits = (int) ((long) packed.length * Long.SIZE / volume);
+        if (bits < 1 || bits > Integer.SIZE || (volume * bits + Long.SIZE - 1) / Long.SIZE != packed.length) {
+            return false;
         }
-        return new IllegalStateException("Failed to scan schematic preview section", cause);
+        int nonzero = 0;
+        for (int sample = 0; sample < 64; sample++) {
+            if (packed[(int) ((long) sample * packed.length / 64)] != 0 && ++nonzero > 4) {
+                return false;
+            }
+        }
+        var visited = new LongOpenHashSet();
+        int width = region.size.getX();
+        int depth = region.size.getZ();
+        int wordLimit = Math.max(64, packed.length / 8);
+        int nonzeroWords = 0;
+        for (int i = 0; i < packed.length; i++) {
+            if ((i & 4095) == 0) {
+                checkCancelled();
+            }
+            if (packed[i] == 0) {
+                continue;
+            }
+            if (++nonzeroWords > wordLimit) {
+                return false;
+            }
+            long first = (long) i * Long.SIZE / bits;
+            long last = Math.min(volume - 1, ((long) i * Long.SIZE + Long.SIZE - 1) / bits);
+            // Mark every section touched by the word, including an entry split across words.
+            for (long entry = first; entry <= last;) {
+                int localX = (int) (entry % width);
+                long row = entry / width;
+                int x = region.x + localX;
+                int y = region.y + (int) (row / depth);
+                int z = region.z + (int) (row % depth);
+                visited.add(SchematicPreviewModel.packPosition(x >> 4, y >> 4, z >> 4));
+                entry += Math.min(width - localX, 16 - (x & 15));
+            }
+        }
+        var positions = visited.iterator();
+        while (positions.hasNext()) {
+            long key = positions.nextLong();
+            int x = (int) (key >>> 42);
+            int y = (int) ((key >>> 21) & 0x1FFFFF);
+            int z = (int) (key & 0x1FFFFF);
+            addSection(region, sections, x, y, z);
+        }
+        return true;
     }
 
-    private static void checkCancelled(BooleanSupplier cancelled) {
-        if (Thread.currentThread().isInterrupted() || cancelled.getAsBoolean()) {
+    private static void addSection(RegionSource region, Long2ObjectOpenHashMap<SchematicPreviewModel.Section> sections,
+                                   int x, int y, int z) {
+        long key = SchematicPreviewModel.packPosition(x, y, z);
+        var section = sections.get(key);
+        if (section == null) {
+            sections.put(key, new SchematicPreviewModel.Section(x, y, z, region));
+        } else {
+            section.addRegion(region);
+        }
+    }
+
+    // 首批网格覆盖模型各个方向，其余按到默认相机的距离排序
+    private static List<SchematicPreviewModel.Section> prioritize(
+            Long2ObjectOpenHashMap<SchematicPreviewModel.Section> sections, Vec3i size) {
+        // Default camera looks at the model from the negative X, positive Y and positive Z side.
+        double distance = Math.hypot(Math.hypot(size.getX(), size.getY()), size.getZ());
+        double cameraX = size.getX() * 0.5 - distance * 0.64;
+        double cameraY = size.getY() * 0.5 + distance * 0.42;
+        double cameraZ = size.getZ() * 0.5 + distance * 0.64;
+        var ordered = new ArrayList<>(sections.values());
+        Comparator<SchematicPreviewModel.Section> nearest = Comparator.comparingDouble(section -> {
+            double x = section.minX() + 8 - cameraX;
+            double y = section.minY() + 8 - cameraY;
+            double z = section.minZ() + 8 - cameraZ;
+            return x * x + y * y + z * z;
+        });
+        ordered.sort(nearest.thenComparingInt(SchematicPreviewModel.Section::minX)
+                .thenComparingInt(SchematicPreviewModel.Section::minY)
+                .thenComparingInt(SchematicPreviewModel.Section::minZ));
+        checkCancelled();
+        var first = new LinkedHashSet<SchematicPreviewModel.Section>();
+        int covered = 0;
+        for (var section : ordered) {
+            int octant = (section.minX() + 8 >= size.getX() * 0.5 ? 1 : 0)
+                    | (section.minY() + 8 >= size.getY() * 0.5 ? 2 : 0)
+                    | (section.minZ() + 8 >= size.getZ() * 0.5 ? 4 : 0);
+            int bit = 1 << octant;
+            if ((covered & bit) == 0) {
+                first.add(section);
+                covered |= bit;
+            }
+            if (covered == 255) {
+                break;
+            }
+        }
+        ordered.removeAll(first);
+        ordered.addAll(0, first);
+        return ordered;
+    }
+
+    private static void collectBlockEntities(RegionSource region, Map<?, ?> source,
+                                             Map<BlockPos, Supplier<CompoundTag>> output) {
+        int count = 0;
+        for (var entry : source.entrySet()) {
+            if ((count++ & 255) == 0) {
+                checkCancelled();
+            }
+            if (!(entry.getKey() instanceof BlockPos pos) || !region.containsLocal(pos.getX(), pos.getY(), pos.getZ())) {
+                continue;
+            }
+            //#if MC >= 26.2
+            //$$ if (entry.getValue() instanceof CompoundData data) {
+            //$$     output.putIfAbsent(pos.offset(region.x, region.y, region.z),
+            //$$             () -> DataConverterNbt.toVanillaCompound(data));
+            //$$ }
+            //#else
+            if (entry.getValue() instanceof CompoundTag tag) {
+                output.putIfAbsent(pos.offset(region.x, region.y, region.z), tag::copy);
+            }
+            //#endif
+        }
+    }
+
+    private static void checkCancelled() {
+        if (Thread.currentThread().isInterrupted()) {
             throw new CancellationException("Schematic preview load cancelled");
         }
     }
 
-    private static int capacityFor(int size) {
-        return Math.max(16, (int) Math.ceil(size / 0.75D));
-    }
-
-    private static final class SectionCursor {
-        private final int minSectionX;
-        private final int minSectionZ;
-        private final int maxSectionX;
-        private final int maxSectionY;
-        private final int maxSectionZ;
-        private int sectionX;
-        private int sectionY;
-        private int sectionZ;
-
-        private SectionCursor(RegionSource region) {
-            this.minSectionX = region.originX() >> 4;
-            this.minSectionZ = region.originZ() >> 4;
-            this.maxSectionX = (region.originX() + region.sizeX() - 1) >> 4;
-            this.maxSectionY = (region.originY() + region.sizeY() - 1) >> 4;
-            this.maxSectionZ = (region.originZ() + region.sizeZ() - 1) >> 4;
-            this.sectionX = this.minSectionX;
-            this.sectionY = region.originY() >> 4;
-            this.sectionZ = this.minSectionZ;
+    record RegionSource(int x, int y, int z, Vec3i size, LitematicaBitArray storage,
+                        BlockState[] palette, Map<?, ?> entities) {
+        private boolean containsLocal(int x, int y, int z) {
+            return x >= 0 && y >= 0 && z >= 0 && x < this.size.getX() && y < this.size.getY() && z < this.size.getZ();
         }
 
-        private boolean hasNext() {
-            return this.sectionY <= this.maxSectionY;
+        BlockState stateAt(int x, int y, int z) {
+            int localX = x - this.x;
+            int localY = y - this.y;
+            int localZ = z - this.z;
+            if (!this.containsLocal(localX, localY, localZ)) {
+                return null;
+            }
+            return this.read(((long) localY * this.size.getZ() + localZ) * this.size.getX() + localX);
         }
 
-        private long sectionCount() {
-            return (long) (this.maxSectionX - this.minSectionX + 1)
-                    * (this.maxSectionY - this.sectionY + 1)
-                    * (this.maxSectionZ - this.minSectionZ + 1);
-        }
-
-        private SectionCoordinates next() {
-            SectionCoordinates coordinates = new SectionCoordinates(this.sectionX, this.sectionY, this.sectionZ);
-            if (++this.sectionX > this.maxSectionX) {
-                this.sectionX = this.minSectionX;
-                if (++this.sectionZ > this.maxSectionZ) {
-                    this.sectionZ = this.minSectionZ;
-                    this.sectionY++;
+        boolean decode(int sectionX, int sectionY, int sectionZ, BlockState[] states, boolean overlapping) {
+            int startX = Math.max(sectionX, this.x);
+            int startY = Math.max(sectionY, this.y);
+            int startZ = Math.max(sectionZ, this.z);
+            int endX = Math.min(sectionX + 16, this.x + this.size.getX());
+            int endY = Math.min(sectionY + 16, this.y + this.size.getY());
+            int endZ = Math.min(sectionZ + 16, this.z + this.size.getZ());
+            boolean nonempty = false;
+            for (int y = startY; y < endY; y++) {
+                checkCancelled();
+                for (int z = startZ; z < endZ; z++) {
+                    int index = (y - sectionY) * 256 + (z - sectionZ) * 16 + startX - sectionX;
+                    long packedIndex = ((long) (y - this.y) * this.size.getZ() + z - this.z) * this.size.getX()
+                            + startX - this.x;
+                    for (int x = startX; x < endX; x++, index++, packedIndex++) {
+                        if (!overlapping || states[index] == null) {
+                            BlockState state = this.read(packedIndex);
+                            states[index] = state;
+                            nonempty |= state != null;
+                        }
+                    }
                 }
             }
-            return coordinates;
-        }
-    }
-
-    private record Bounds(int minX, int minY, int minZ, int maxXExclusive, int maxYExclusive,
-                          int maxZExclusive) {
-    }
-
-    private record RegionSource(int originX, int originY, int originZ, int sizeX, int sizeY, int sizeZ,
-                                LitematicaBitArray storage, BlockState[] palette, Map<?, ?> blockEntities) {
-        private long volume() {
-            return (long) this.sizeX * this.sizeY * this.sizeZ;
+            return nonempty;
         }
 
-        private RegionSource relativeTo(int minX, int minY, int minZ) {
-            return new RegionSource(this.originX - minX, this.originY - minY, this.originZ - minZ,
-                    this.sizeX, this.sizeY, this.sizeZ, this.storage, this.palette, this.blockEntities);
+        private BlockState read(long index) {
+            int id = this.storage.getAt(index);
+            return id >= 0 && id < this.palette.length ? this.palette[id] : null;
         }
-    }
-
-    private record SectionData(int sectionX, int sectionY, int sectionZ, BlockState[] states) {
-    }
-
-    private record SectionCoordinates(int x, int y, int z) {
     }
 }
