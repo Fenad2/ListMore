@@ -77,5 +77,8 @@
   "listmore.config.generic.name.containerSignalPreview": "容器信号预览",
   "listmore.config.generic.prettyName.containerSignalPreview": "容器信号预览",
   "listmore.config.generic.comment.containerSignalPreview": "在打开的方块容器界面左上角显示比较器信号强度",
-  "listmore.schematic_preview.no_geometry": "没有可预览的方块"
+  "listmore.schematic_preview.no_geometry": "没有可预览的方块",
+  "listmore.schematic_preview.info_loading": "正在读取原理图信息...",
+  "listmore.schematic_preview.info_failed": "原理图信息读取失败",
+  "listmore.schematic_preview.blocks_unknown": "方块总数：%s"
 }

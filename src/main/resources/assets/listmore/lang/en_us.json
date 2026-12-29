@@ -77,5 +77,8 @@
   "listmore.config.generic.name.containerSignalPreview": "Container Signal Preview",
   "listmore.config.generic.prettyName.containerSignalPreview": "Container Signal Preview",
   "listmore.config.generic.comment.containerSignalPreview": "Show the comparator signal strength of the open block container.",
-  "listmore.schematic_preview.no_geometry": "No visible blocks"
+  "listmore.schematic_preview.no_geometry": "No visible blocks",
+  "listmore.schematic_preview.info_loading": "Loading schematic information...",
+  "listmore.schematic_preview.info_failed": "Could not load schematic information",
+  "listmore.schematic_preview.blocks_unknown": "Total blocks: %s"
 }
