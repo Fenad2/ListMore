@@ -35,7 +35,11 @@ public abstract class AbstractContainerScreenMixin {
 
     //#if MC >= 26.1
     //$$ @Inject(method = "extractRenderState", at = @At("TAIL"))
+    //#if MC >= 26.4
+    //$$ private void listmore$renderSignal(GuiGraphicsExtractor graphics, CallbackInfo ci) {
+    //#else
     //$$ private void listmore$renderSignal(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick, CallbackInfo ci) {
+    //#endif
     //#else
     @Inject(method = "render", at = @At("TAIL"))
     private void listmore$renderSignal(GuiGraphics graphics, int mouseX, int mouseY, float partialTick, CallbackInfo ci) {

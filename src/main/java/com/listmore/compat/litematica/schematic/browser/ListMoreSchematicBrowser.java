@@ -59,6 +59,14 @@ public final class ListMoreSchematicBrowser extends WidgetSchematicBrowser {
         super.setLastSelectedEntry(entry, index);
     }
 
+    //#if MC >= 26.4
+    //$$ @Override
+    //$$ protected void drawAdditionalContents(GuiContext context) {
+    //$$     this.lastMouseX = context.mouseX();
+    //$$     this.lastMouseY = context.mouseY();
+    //$$     super.drawAdditionalContents(context);
+    //$$ }
+    //#else
     @Override
     protected void drawAdditionalContents(
             //#if MC >= 1.21.11
@@ -71,6 +79,7 @@ public final class ListMoreSchematicBrowser extends WidgetSchematicBrowser {
         this.lastMouseY = mouseY;
         super.drawAdditionalContents(context, mouseX, mouseY);
     }
+    //#endif
 
     @Override
     protected void drawSelectedSchematicInfo(

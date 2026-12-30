@@ -89,6 +89,9 @@ public abstract class WidgetStringListEditEntryMixin extends WidgetConfigOptionB
                 clicked.setDisplayString(this.getToggleText(entry));
                 ListMoreConfigs.saveToFile();
             }
+            //#if MC >= 26.4
+            //$$ return true;
+            //#endif
         });
     }
 
