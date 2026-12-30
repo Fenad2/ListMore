@@ -59,6 +59,14 @@ public final class ListMoreSchematicBrowser extends WidgetSchematicBrowser {
         super.setLastSelectedEntry(entry, index);
     }
 
+    //#if MC >= 26.4
+    //$$ @Override
+    //$$ protected void drawAdditionalContents(GuiContext context) {
+    //$$     this.lastMouseX = context.mouseX();
+    //$$     this.lastMouseY = context.mouseY();
+    //$$     super.drawAdditionalContents(context);
+    //$$ }
+    //#else
     @Override
     protected void drawAdditionalContents(
             //#if MC >= 1.21.11
@@ -71,6 +79,7 @@ public final class ListMoreSchematicBrowser extends WidgetSchematicBrowser {
         this.lastMouseY = mouseY;
         super.drawAdditionalContents(context, mouseX, mouseY);
     }
+    //#endif
 
     @Override
     protected void drawSelectedSchematicInfo(
@@ -93,26 +102,41 @@ public final class ListMoreSchematicBrowser extends WidgetSchematicBrowser {
         int y = this.posY;
         int height = Math.min(this.infoHeight, this.parent.getMaxInfoHeight());
         RenderUtils.drawOutlinedBox(context, x, y, this.infoWidth, height, 0xA0000000, COLOR_HORIZONTAL_BAR);
-        if (meta == null) {
-            this.previewLayout = null;
-            String statusKey = this.previewSession.hasFailure()
-                    ? "listmore.schematic_preview.failed" : "listmore.schematic_preview.loading";
-            this.drawString(context, StringUtils.translate(statusKey), x + 8,
-                    y + Math.max(8, height / 2 - 4), 0xFFB9C6D0);
-            return;
-        }
         x += 3;
         y += 3;
         int textColor = 0xC0C0C0C0;
         int valueColor = 0xFFFFFFFF;
-        SchematicSchema version = meta.schema();
-
         this.drawString(context, StringUtils.translate("litematica.gui.label.schematic_info.name"), x, y, textColor);
         y += 12;
-        this.drawString(context, meta.name(), x + 4, y, valueColor);
+        String name = meta == null ? entry.getFullPath().getFileName().toString() : meta.name();
+        this.drawString(context, name, x + 4, y, valueColor);
         y += 12;
-        this.drawString(context, StringUtils.translate("litematica.gui.label.schematic_info.schematic_author", meta.author()), x, y, textColor);
+        this.drawString(context, StringUtils.translate("litematica.gui.label.schematic_info.schematic_author",
+                meta == null ? "…" : meta.author()), x, y, textColor);
         y += 12;
+        String totalBlocks = meta == null || meta.totalBlocks() < 0
+                ? StringUtils.translate("listmore.schematic_preview.blocks_unknown", meta == null && !this.previewSession.hasFailure() ? "…" : "?")
+                : StringUtils.translate("litematica.gui.label.schematic_info.total_blocks", meta.totalBlocks());
+        this.drawString(context, totalBlocks, x, y, textColor);
+        y += 12;
+        if (meta != null) {
+            y = this.drawMetadataDetails(context, meta, x, y, textColor, valueColor);
+        }
+        y += 12;
+        int previewHeight = height - (y - this.posY) - 6;
+        this.previewLayout = previewHeight >= 64 ? new SchematicPreviewLayout(x + 4, y, this.infoWidth - 10, previewHeight) : null;
+        if (this.previewLayout != null) {
+            SchematicPreviewOverlay.draw(context, this.previewLayout, this.previewSession, this.lastMouseX, this.lastMouseY);
+        }
+    }
+
+    private int drawMetadataDetails(
+            //#if MC >= 1.21.11
+            //$$ GuiContext context,
+            //#else
+            GuiGraphics context,
+            //#endif
+            SchematicInfo meta, int x, int y, int textColor, int valueColor) {
         this.drawString(context, StringUtils.translate("litematica.gui.label.schematic_info.time_created", DATE_FORMAT.format(new Date(meta.timeCreated()))), x, y, textColor);
         y += 12;
         if (meta.modified()) {
@@ -125,23 +149,17 @@ public final class ListMoreSchematicBrowser extends WidgetSchematicBrowser {
         if (this.parent.getScreenHeight() >= 340) {
             this.drawString(context, StringUtils.translate("litematica.gui.label.schematic_info.total_volume", meta.totalVolume()), x, y, textColor);
             y += 12;
-            if (meta.totalBlocks() > 0) {
-                this.drawString(context, StringUtils.translate("litematica.gui.label.schematic_info.total_blocks", meta.totalBlocks()), x, y, textColor);
-                y += 12;
-            }
             this.drawString(context, StringUtils.translate("litematica.gui.label.schematic_info.enclosing_size"), x, y, textColor);
             y += 12;
             this.drawString(context, size, x + 4, y, valueColor);
             y += 12;
         } else {
-            String total = meta.totalBlocks() > 0
-                    ? StringUtils.translate("litematica.gui.label.schematic_info.total_blocks_and_volume", meta.totalBlocks(), meta.totalVolume())
-                    : StringUtils.translate("litematica.gui.label.schematic_info.total_volume", meta.totalVolume());
-            this.drawString(context, total, x, y, textColor);
+            this.drawString(context, StringUtils.translate("litematica.gui.label.schematic_info.total_volume", meta.totalVolume()), x, y, textColor);
             y += 12;
             this.drawString(context, StringUtils.translate("litematica.gui.label.schematic_info.enclosing_size_value", size), x, y, textColor);
             y += 12;
         }
+        SchematicSchema version = this.previewSession.schema();
         if (version != null) {
             this.drawString(context, StringUtils.translate("litematica.gui.label.schematic_info.version", version.litematicVersion()), x, y, textColor);
             y += 12;
@@ -153,12 +171,7 @@ public final class ListMoreSchematicBrowser extends WidgetSchematicBrowser {
                 y += 12;
             }
         }
-        y += 12;
-        int previewHeight = height - (y - this.posY) - 6;
-        this.previewLayout = previewHeight >= 64 ? new SchematicPreviewLayout(x + 4, y, this.infoWidth - 10, previewHeight) : null;
-        if (this.previewLayout != null) {
-            SchematicPreviewOverlay.draw(context, this.previewLayout, this.previewSession, this.lastMouseX, this.lastMouseY);
-        }
+        return y;
     }
 
     @Override

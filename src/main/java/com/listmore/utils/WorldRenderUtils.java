@@ -89,7 +89,11 @@ public final class WorldRenderUtils {
     static RenderContext createFillContext(String id) {
         return new RenderContext(
                 () -> id,
+                //#if MC >= 26.4
+                //$$ MaLiLibPipelines.POSITION_COLOR_MASA_NO_DEPTH
+                //#else
                 MaLiLibPipelines.POSITION_COLOR_MASA_NO_DEPTH_NO_CULL
+                //#endif
                 //#if MC >= 26.2
                 //$$ , 0
                 //#endif
@@ -100,7 +104,11 @@ public final class WorldRenderUtils {
     static RenderContext createOutlineContext(String id) {
         RenderContext context = new RenderContext(
                 () -> id,
+                //#if MC >= 26.4
+                //$$ MaLiLibPipelines.DEBUG_LINES_TRANSLUCENT_NO_DEPTH
+                //#else
                 MaLiLibPipelines.DEBUG_LINES_MASA_SIMPLE_NO_DEPTH_NO_CULL
+                //#endif
                 //#if MC >= 26.2
                 //$$ , 0
                 //#endif

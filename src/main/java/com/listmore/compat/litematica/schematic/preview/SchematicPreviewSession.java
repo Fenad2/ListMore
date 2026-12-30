@@ -7,6 +7,7 @@ import com.listmore.compat.litematica.schematic.preview.SchematicPreviewLoader.L
 import com.listmore.compat.litematica.schematic.preview.SchematicPreviewLoader.SchematicInfo;
 import com.listmore.compat.litematica.schematic.preview.model.SchematicPreviewModel;
 import com.listmore.compat.litematica.schematic.preview.render.SchematicPreviewRenderer;
+import fi.dy.masa.litematica.schematic.SchematicSchema;
 
 import java.nio.file.Path;
 import java.util.concurrent.CancellationException;
@@ -28,6 +29,7 @@ public final class SchematicPreviewSession {
     private boolean completeReported;
     private LoadRequest loadRequest;
     private SchematicInfo info;
+    private SchematicSchema schema;
     private SchematicPreviewModel model;
     private Throwable loadFailure;
     private boolean closed;
@@ -48,8 +50,12 @@ public final class SchematicPreviewSession {
         return this.model;
     }
 
+    public SchematicSchema schema() {
+        return this.schema;
+    }
+
     public boolean isLoading() {
-        return this.loadRequest != null || (this.info == null && this.fileCheck != null);
+        return this.loadRequest != null || (this.info == null && this.fileCheck != null && !this.hasFailure());
     }
 
     public boolean hasFailure() {
@@ -90,6 +96,7 @@ public final class SchematicPreviewSession {
     private void clearPreview() {
         this.releaseLoad();
         this.info = null;
+        this.schema = null;
         this.model = null;
         this.loadFailure = null;
         this.firstFrameReported = false;
@@ -122,6 +129,7 @@ public final class SchematicPreviewSession {
                         this.file.getFileName(), this.elapsedMillis());
             }
             if (this.loadRequest.modelFuture().isDone()) {
+                this.schema = this.loadRequest.schema();
                 this.model = this.loadRequest.modelFuture().join();
                 this.releaseLoad();
                 ListMore.LOGGER.debug("Schematic preview model ready for {} after {} ms",

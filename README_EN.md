@@ -50,12 +50,13 @@
 
 |Minecraft Version|Mod Loader|Status|
 |---|---|---|
-|1\.21\.8|Fabric|Supported|
-|1\.21\.10|Fabric|Supported|
-|1\.21\.11|Fabric|Supported|
+|1\.21\.8|Fabric|Ending soon|
+|1\.21\.10|Fabric|Ending soon|
+|1\.21\.11|Fabric|Ending soon|
 |26\.1\.2|Fabric|Supported|
 |26\.2|Fabric|Supported|
 |26\.3|Fabric|Supported|
+|26\.4 / 26\.4\.1|Fabric|Supported|
 
 ## Dependencies & Installation
 

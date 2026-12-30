@@ -36,7 +36,8 @@ public final class SchematicPreviewOverlay {
         if (session.isLoading()) {
             drawLoading(context, layout, session);
         } else if (session.hasFailure()) {
-            drawCentered(context, layout, StringUtils.translate("listmore.schematic_preview.failed"));
+            drawCentered(context, layout, StringUtils.translate(session.info() == null
+                    ? "listmore.schematic_preview.info_failed" : "listmore.schematic_preview.failed"));
         } else if (session.model() != null) {
             boolean rendered = session.renderer().render(context, layout, session.transform(), session.model());
             if (session.renderer().hasFailure()) {
@@ -66,7 +67,8 @@ public final class SchematicPreviewOverlay {
             //#endif
             SchematicPreviewLayout layout, SchematicPreviewSession session) {
         if (session.info() == null || !session.renderer().renderThumbnail(context, layout, session.info().thumbnail())) {
-            drawCentered(context, layout, StringUtils.translate("listmore.schematic_preview.loading"));
+            drawCentered(context, layout, StringUtils.translate(session.info() == null
+                    ? "listmore.schematic_preview.info_loading" : "listmore.schematic_preview.loading"));
         }
     }
 

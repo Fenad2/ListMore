@@ -60,6 +60,14 @@ import com.mojang.blaze3d.textures.GpuTextureView;
 import com.mojang.blaze3d.ProjectionType;
 import com.mojang.blaze3d.buffers.Std140Builder;
 import com.mojang.blaze3d.pipeline.TextureTarget;
+//#if MC >= 26.4
+//$$ import net.minecraft.client.renderer.RenderPassLayouts;
+//$$ import fi.dy.masa.litematica.render.schematic.buffers.BufferBuilderSchematic;
+//$$ import fi.dy.masa.litematica.render.schematic.block.FluidModelRendererSchematic;
+//$$ import fi.dy.masa.litematica.render.LitematicaPipelines;
+//$$ import fi.dy.masa.litematica.render.uniform.LegacyTerrainFixUniform;
+//$$ import com.mojang.blaze3d.pipeline.RenderPipeline;
+//#endif
 import com.mojang.blaze3d.platform.Lighting;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -74,7 +82,10 @@ import com.mojang.blaze3d.vertex.VertexConsumer;
 //#if MC < 26.2
 import com.mojang.blaze3d.vertex.VertexFormat;
 //#endif
-//#if MC >= 26.1
+//#if MC >= 26.4
+//$$ import fi.dy.masa.litematica.render.schematic.block.BlockModelRendererSchematic;
+//$$ import fi.dy.masa.litematica.render.schematic.block.IBlockOutputSchematic;
+//#elseif MC >= 26.1
 //$$ import fi.dy.masa.litematica.render.schematic.BlockModelRendererSchematic;
 //$$ import fi.dy.masa.litematica.render.schematic.IBlockOutputSchematic;
 //#else
@@ -121,7 +132,11 @@ import net.minecraft.client.renderer.MultiBufferSource;
 //#else
 import net.minecraft.client.renderer.PerspectiveProjectionMatrixBuffer;
 //#endif
+//#if MC < 26.4
 import net.minecraft.client.renderer.RenderPipelines;
+//#else
+//$$ import net.minecraft.client.gui.GuiPipeline;
+//#endif
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayerGroup;
 //#if MC >= 26.1
@@ -130,7 +145,11 @@ import net.minecraft.client.renderer.chunk.ChunkSectionLayerGroup;
 import net.minecraft.client.gui.render.state.BlitRenderState;
 //#endif
 import net.minecraft.client.renderer.texture.TextureAtlas;
+//#if MC < 26.4
 import net.minecraft.client.renderer.texture.DynamicTexture;
+//#else
+//$$ import net.minecraft.client.renderer.texture.TextureResources;
+//#endif
 import net.minecraft.client.resources.model.ModelManager;
 import net.minecraft.core.BlockPos;
 //#if MC < 26.1
@@ -184,7 +203,11 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
     private SchematicPreviewWorld workerWorld;
     private RenderThreadBuild renderThreadBuild;
     private TextureTarget target;
+    //#if MC < 26.4
     private DynamicTexture thumbnail;
+    //#else
+    //$$ private TextureResources thumbnail;
+    //#endif
     private final Map<ChunkSectionLayer, ByteBufferBuilder> sectionAllocators =
             new EnumMap<>(ChunkSectionLayer.class);
     //#if MC >= 1.21.11
@@ -208,8 +231,13 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
     //$$ private GameRenderState blockEntityGameRenderState;
     //#endif
     //#endif
-    //#if MC >= 26.1
+    //#if MC >= 26.4
+    //$$ private FluidModelRendererSchematic fluidRenderer;
+    //$$ private LegacyTerrainFixUniform legacyTerrainUniform;
+    //#elseif MC >= 26.1
     //$$ private FluidRenderer fluidRenderer;
+    //#endif
+    //#if MC >= 26.1
     //$$ private BlockModelRendererSchematic blockModelRenderer;
     //#endif
     // 将原理图模型渲染到离屏帧缓冲，再将结果贴图绘制到 GUI 面板
@@ -298,7 +326,12 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
                         image.setPixel(x, y, pixels[i++]);
                     }
                 }
+                //#if MC < 26.4
                 this.thumbnail = new DynamicTexture(() -> "ListMore schematic thumbnail", image);
+                //#else
+                //$$ this.thumbnail = TextureResources.from2dImage(() -> "ListMore schematic thumbnail", image);
+                //$$ image.close();
+                //#endif
             } catch (RuntimeException failure) {
                 image.close();
                 ListMore.LOGGER.debug("Could not upload schematic thumbnail", failure);
@@ -308,7 +341,13 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
         this.ensureSampler();
         int x = layout.contentX() + (layout.contentWidth() - size) / 2;
         int y = layout.contentY() + (layout.contentHeight() - size) / 2;
-        this.blit(context, this.thumbnail.getTextureView(), x, y, size, size, 0.0F, 1.0F);
+        this.blit(context, this.thumbnail
+                //#if MC < 26.4
+                .getTextureView()
+                //#else
+                //$$ .textureView()
+                //#endif
+                , x, y, size, size, 0.0F, 1.0F);
         return true;
     }
 
@@ -324,7 +363,11 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
         GuiGraphicsAccessor graphics = (GuiGraphicsAccessor) context;
         //#endif
         BlitRenderState blit = new BlitRenderState(
+                //#if MC < 26.4
                 RenderPipelines.GUI_TEXTURED,
+                //#else
+                //$$ GuiPipeline.TEXTURED,
+                //#endif
                 //#if MC >= 1.21.11
                 //$$ TextureSetup.singleTexture(texture, this.sampler),
                 //#else
@@ -373,7 +416,12 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
     // 客户端世界或方块图集变更时清空网格缓存
     private void checkRenderContext() {
         Minecraft minecraft = Minecraft.getInstance();
-        var atlas = minecraft.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
+        var atlas = minecraft.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS)
+                //#if MC >= 26.4
+                //$$ .textureView();
+                //#else
+                .getTextureView();
+                //#endif
         if (this.atlasView != atlas || this.meshLevel != minecraft.level) {
             this.releaseMeshes(false);
             this.clearCache();
@@ -381,7 +429,11 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
             this.atlasView = atlas;
             this.meshLevel = minecraft.level;
             //#if MC >= 26.1
+            //#if MC >= 26.4
+            //$$ this.fluidRenderer = new FluidModelRendererSchematic(minecraft.getModelManager().getFluidStateModelSet());
+            //#else
             //$$ this.fluidRenderer = new FluidRenderer(minecraft.getModelManager().getFluidStateModelSet());
+            //#endif
             //$$ this.blockModelRenderer = null;
             //#endif
         }
@@ -493,7 +545,11 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
         PoseStack pose = new PoseStack();
         RandomSource random = RandomSource.create();
         //#endif
-        //#if MC >= 26.1
+        //#if MC >= 26.4
+        //$$ this.fluidRenderer.setYOffset(section.minY());
+        //$$ IBlockOutputSchematic blockOutput = (x, y, z, quad, instance) ->
+        //$$         ((BufferBuilderSchematic) chunk.builder(quad.materialInfo().layer())).putBlockBakedQuad(x, y, z, quad, instance);
+        //#elseif MC >= 26.1
         //$$ FluidRenderer.Output fluidOutput = layer -> offsetVertexConsumer(chunk.builder(layer), section.minY());
         //$$ IBlockOutputSchematic blockOutput = (x, y, z, quad, instance) -> chunk.builder(quad.materialInfo().layer())
         //$$ 		.putBlockBakedQuad(x, y, z, quad, instance);
@@ -518,7 +574,11 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
                 //#if MC >= 26.1
                 //$$ FluidState fluidState = state.getFluidState();
                 //$$ if (!fluidState.isEmpty()) {
+                //#if MC >= 26.4
+                //$$ 	this.fluidRenderer.tesselateSchematic(view, position, layer -> (BufferBuilderSchematic) chunk.builder(layer), state, fluidState);
+                //#else
                 //$$ 	this.fluidRenderer.tesselate(view, position, fluidOutput, state, fluidState);
+                //#endif
                 //$$ }
                 //#else
                 FluidState fluidState = state.getFluidState();
@@ -670,7 +730,12 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
 
     // 按距离排序所有网格，为每个网格构建 Transform/SectionInfo Uniform，然后分不透明/半透明两层渲染
     private void renderMeshes(Vector3f camera) {
-        var atlas = Minecraft.getInstance().getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
+        var atlas = Minecraft.getInstance().getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS)
+                //#if MC >= 26.4
+                //$$ .textureView();
+                //#else
+                .getTextureView();
+                //#endif
         List<ChunkMesh> orderedMeshes = this.sortedMeshes;
         if (this.meshOrderDirty || !this.sortCamera.equals(camera)) {
             orderedMeshes.clear();
@@ -679,7 +744,16 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
             this.sortCamera.set(camera);
             this.meshOrderDirty = false;
         }
-        //#if MC >= 26.3
+        //#if MC >= 26.4
+        //$$ DynamicGpuData.Transform[] transforms = new DynamicGpuData.Transform[orderedMeshes.size()];
+        //$$ for (int i = 0; i < orderedMeshes.size(); i++) {
+        //$$     ChunkMesh mesh = orderedMeshes.get(i);
+        //$$     transforms[i] = new DynamicGpuData.Transform(RenderSystem.getModelViewMatrixCopy(),
+        //$$             new Vector4f(1.0F), new Vector3f(mesh.chunk().getMinBlockX() - camera.x, -camera.y,
+        //$$             mesh.chunk().getMinBlockZ() - camera.z), new Matrix4f());
+        //$$ }
+        //$$ GpuBufferSlice[] sectionUniforms = RenderSystem.getDynamicUniforms().writeTransforms(transforms);
+        //#elseif MC >= 26.3
         //$$ DynamicGpuData.ChunkSectionInfo[] sections = new DynamicGpuData.ChunkSectionInfo[orderedMeshes.size()];
         //$$ for (int i = 0; i < orderedMeshes.size(); i++) {
         //$$ 	ChunkMesh mesh = orderedMeshes.get(i);
@@ -752,6 +826,34 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
     private void renderLayerGroup(List<ChunkMesh> orderedMeshes, GpuBufferSlice[] meshUniforms,
                                   GpuTextureView atlas, GpuBuffer sharedIndex, IndexType sharedIndexType,
                                   ChunkSectionLayerGroup group) {
+        //#if MC >= 26.4
+        //$$ if (this.legacyTerrainUniform == null) {
+        //$$     this.legacyTerrainUniform = new LegacyTerrainFixUniform();
+        //$$ }
+        //$$ this.legacyTerrainUniform.updateBuffer(atlas.getWidth(0), atlas.getHeight(0), 1.0F);
+        //$$ try (RenderPass pass = this.openPreviewPass(() -> "ListMore schematic preview " + group.label())) {
+        //$$     RenderSystem.bindDefaultUniforms(pass);
+        //$$     for (ChunkSectionLayer layer : group.layers()) {
+        //$$         pass.setPipeline(RenderSystem.getCompiledPipeline(previewPipeline(layer), pass.activeSubpass()));
+        //$$         this.legacyTerrainUniform.drawPass(pass);
+        //$$         pass.setUniform("Sampler0", atlas, this.sampler);
+        //$$         pass.setUniform("Sampler2", Minecraft.getInstance().gameRenderer.lightmap(), this.sampler);
+        //$$         for (int i = 0; i < orderedMeshes.size(); i++) {
+        //$$             SectionBuffers mesh = orderedMeshes.get(i).buffers().get(layer);
+        //$$             if (mesh == null || mesh.indexCount() <= 0 || mesh.vertexBuffer().isClosed()) {
+        //$$                 continue;
+        //$$             }
+        //$$             pass.setUniform("DynamicTransforms", meshUniforms[i]);
+        //$$             pass.setVertexBuffer(0, mesh.vertexBuffer().slice());
+        //$$             pass.setIndexBuffer(mesh.indexBuffer() == null ? sharedIndex : mesh.indexBuffer(),
+        //$$                     mesh.indexBuffer() == null ? sharedIndexType : mesh.indexType());
+        //$$             pass.drawIndexed(mesh.indexCount(), 1, 0, 0, 0);
+        //$$         }
+        //$$     }
+        //$$ } finally {
+        //$$     this.legacyTerrainUniform.endFrame();
+        //$$ }
+        //#else
         try (RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(
                 () -> "ListMore schematic preview " + group.label(), this.target.getColorTextureView(),
                 //#if MC >= 26.2
@@ -830,7 +932,23 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
                 }
             }
         }
+        //#endif
     }
+
+    //#if MC >= 26.4
+    //$$ private RenderPass openPreviewPass(java.util.function.Supplier<String> label) {
+    //$$     return RenderSystem.getDevice().createCommandEncoder().createRenderPass(label,
+    //$$             RenderPassLayouts.COLOR_DEPTH, this.target.getColorTextureView(), this.target.getDepthTextureView());
+    //$$ }
+    //$$
+    //$$ private static RenderPipeline previewPipeline(ChunkSectionLayer layer) {
+    //$$     return switch (layer) {
+    //$$         case SOLID -> LitematicaPipelines.LEGACY_SOLID_TERRAIN;
+    //$$         case CUTOUT -> LitematicaPipelines.LEGACY_CUTOUT_TERRAIN;
+    //$$         case TRANSLUCENT -> LitematicaPipelines.LEGACY_TRANSLUCENT;
+    //$$     };
+    //$$ }
+    //#endif
 
     // 取消未完成的构建，按需缓存已上传的网格和进度
     private void releaseMeshes(boolean cache) {
@@ -947,9 +1065,13 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
             //$$ 	pose.popPose();
             //$$ }
             //$$ try (FeatureRenderDispatcher.PreparedFrame frame = this.blockEntityFeatureDispatcher.prepareFrame(this.blockEntitySubmitNodes);
+            //#if MC >= 26.4
+            //$$         RenderPass pass = this.openPreviewPass(() -> "ListMore schematic preview block entities")) {
+            //#else
             //$$ 		RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(
             //$$ 				() -> "ListMore schematic preview block entities", this.target.getColorTextureView(),
             //$$ 				Optional.empty(), this.target.getDepthTextureView(), OptionalDouble.empty())) {
+            //#endif
             //$$ 	RenderSystem.bindDefaultUniforms(pass);
             //$$ 	FeatureRenderDispatcher.renderAllFeatures(pass, frame);
             //$$ }
@@ -1273,10 +1395,17 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
         }
 
         private BufferBuilder builder(ChunkSectionLayer layer) {
-            return this.builders.computeIfAbsent(layer, ignored -> new BufferBuilder(
+            return this.builders.computeIfAbsent(layer, ignored ->
+                    //#if MC >= 26.4
+                    //$$ new BufferBuilderSchematic(
+                    //#else
+                    new BufferBuilder(
+                    //#endif
                     this.allocators.computeIfAbsent(layer, unused -> this.worker
                             ? new ByteBufferBuilder(4096, MAX_WORKER_LAYER_BYTES) : new ByteBufferBuilder(4096)),
-                    //#if MC >= 26.3
+                    //#if MC >= 26.4
+                    //$$ previewPipeline(layer).getPrimitiveTopology(), previewPipeline(layer).getVertexFormatBinding(0)
+                    //#elseif MC >= 26.3
                     //$$ layer.pipeline(false).getPrimitiveTopology(), layer.vertexFormat()
                     //#elseif MC >= 26.2
                     //$$ layer.pipeline().getPrimitiveTopology(), layer.vertexFormat()
@@ -1383,6 +1512,16 @@ public final class SchematicPreviewRenderer implements AutoCloseable {
 
     @Override
     public void close() {
+        //#if MC >= 26.4
+        //$$ if (this.legacyTerrainUniform != null) {
+        //$$     try {
+        //$$         this.legacyTerrainUniform.close();
+        //$$     } catch (Exception exception) {
+        //$$         ListMore.LOGGER.warn("Could not close schematic preview terrain uniform", exception);
+        //$$     }
+        //$$     this.legacyTerrainUniform = null;
+        //$$ }
+        //#endif
         this.releaseMeshes(false);
         this.clearCache();
         this.closeThumbnail();

@@ -49,7 +49,11 @@ public final class SoundSourceHighlightManager implements SoundEventListener {
     }
 
     @Override
-    public void onPlaySound(SoundInstance sound, WeighedSoundEvents soundEvent, float range) {
+    public void onPlaySound(SoundInstance sound, WeighedSoundEvents soundEvent, float range
+            //#if MC >= 26.4
+            //$$ , boolean queued
+            //#endif
+    ) {
         // 实体绑定的音源-> 直接高亮实体
         if (sound instanceof EntityBoundSoundInstance entityBoundSound) {
             Entity entity = ((EntityBoundSoundInstanceAccessor) entityBoundSound).listmore$getEntity();

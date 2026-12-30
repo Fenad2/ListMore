@@ -6,6 +6,16 @@ import com.listmore.compat.litematica.schematic.preview.model.SchematicPreviewSc
 import fi.dy.masa.litematica.schematic.LitematicaSchematic;
 import fi.dy.masa.litematica.schematic.SchematicMetadata;
 import fi.dy.masa.litematica.schematic.SchematicSchema;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.TagType;
+import net.minecraft.nbt.visitors.CollectFields;
+import net.minecraft.nbt.visitors.FieldSelector;
+
+//#if MC >= 26.3
+//$$ import fi.dy.masa.malilib.util.data.tag.converter.DataConverterNbt;
+//#endif
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -30,6 +40,8 @@ public final class SchematicPreviewLoader {
     private static final int MAX_CACHE_ENTRIES = 24;
     private static final ExecutorService ATTRIBUTE_EXECUTOR = Executors.newSingleThreadExecutor(
             threadFactory("ListMore preview attributes"));
+    private static final ThreadPoolExecutor METADATA_EXECUTOR = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+            new LinkedBlockingQueue<>(), threadFactory("ListMore preview metadata"));
     private static final ThreadPoolExecutor FILE_EXECUTOR = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS,
             new LinkedBlockingQueue<>(), threadFactory("ListMore preview file"));
     private static final LinkedHashMap<Path, CacheEntry> CACHE = new LinkedHashMap<>(16, 0.75F, true);
@@ -72,12 +84,28 @@ public final class SchematicPreviewLoader {
             CacheEntry entry = new CacheEntry(stamp);
             entry.subscribers = 1;
             CACHE.put(file, entry);
+            entry.metadataWorker = new FutureTask<>(() -> readMetadata(file, entry), null);
             entry.worker = new FutureTask<>(() -> readAndIndex(file, entry), null);
-            FILE_EXECUTOR.execute(entry.worker);
+            METADATA_EXECUTOR.execute(entry.metadataWorker);
             return new LoadRequest(file, entry);
         }
     }
 
+    // 先发布基础信息
+    private static void readMetadata(Path file, CacheEntry entry) {
+        try {
+            entry.info.complete(readMetadata(file));
+        } catch (Throwable throwable) {
+            ListMore.LOGGER.debug("Schematic preview metadata read failed for {}", file.getFileName(), throwable);
+        }
+        synchronized (CACHE) {
+            if (!entry.model.isCancelled()) {
+                FILE_EXECUTOR.execute(entry.worker);
+            }
+        }
+    }
+
+    // 后台继续解析完整模型
     private static void readAndIndex(Path file, CacheEntry entry) {
         long started = System.nanoTime();
         try {
@@ -89,10 +117,13 @@ public final class SchematicPreviewLoader {
             if (Thread.currentThread().isInterrupted()) {
                 throw new CancellationException("Schematic preview load cancelled");
             }
-            SchematicInfo info = SchematicInfo.from(schematic.getMetadata());
             long parsed = System.nanoTime();
-            // 索引构建期间，界面可以显示内嵌缩略图
-            entry.info.complete(info);
+            entry.schema = schematic.getMetadata().getSchematicSchema();
+            SchematicInfo info = entry.info.getNow(null);
+            if (info == null) {
+                info = SchematicInfo.from(schematic.getMetadata());
+                entry.info.complete(info);
+            }
             long thumbnailBytes = info.thumbnail() == null ? 0 : (long) info.thumbnail().length * Integer.BYTES;
             SchematicPreviewModel model = SchematicPreviewScanner.index(schematic, entry.stamp.size(), thumbnailBytes);
             synchronized (CACHE) {
@@ -110,6 +141,21 @@ public final class SchematicPreviewLoader {
                 CACHE.remove(file, entry);
             }
         }
+    }
+
+    static SchematicInfo readMetadata(Path file) throws IOException {
+        var collector = new MetadataCollector();
+        NbtIo.parseCompressed(file, collector, NbtAccounter.unlimitedHeap());
+        if (!(collector.getResult() instanceof CompoundTag root) || !root.contains("Metadata")) {
+            throw new IOException("Missing schematic metadata");
+        }
+        SchematicMetadata metadata = new SchematicMetadata();
+        //#if MC >= 26.3
+        //$$ metadata.readData(DataConverterNbt.fromVanillaCompound(root.getCompoundOrEmpty("Metadata")));
+        //#else
+        metadata.readFromNBT(root.getCompoundOrEmpty("Metadata"));
+        //#endif
+        return SchematicInfo.from(metadata);
     }
 
     // 超出容量时优先淘汰最久未访问的已完成条目
@@ -156,6 +202,10 @@ public final class SchematicPreviewLoader {
             return this.entry.model;
         }
 
+        SchematicSchema schema() {
+            return this.entry.schema;
+        }
+
         void release() {
             synchronized (CACHE) {
                 if (this.released) {
@@ -165,7 +215,9 @@ public final class SchematicPreviewLoader {
                 if (--this.entry.subscribers == 0 && !this.entry.model.isDone()) {
                     CACHE.remove(this.file, this.entry);
                     this.entry.worker.cancel(true);
+                    this.entry.metadataWorker.cancel(true);
                     FILE_EXECUTOR.remove(this.entry.worker);
+                    METADATA_EXECUTOR.remove(this.entry.metadataWorker);
                     this.entry.info.cancel(false);
                     this.entry.model.cancel(false);
                 }
@@ -176,7 +228,7 @@ public final class SchematicPreviewLoader {
 
     public record SchematicInfo(String name, String author, long timeCreated, long timeModified,
                                 boolean modified, int regionCount, int totalVolume, int totalBlocks,
-                                int sizeX, int sizeY, int sizeZ, SchematicSchema schema, int[] thumbnail) {
+                                int sizeX, int sizeY, int sizeZ, int[] thumbnail) {
         private static SchematicInfo from(SchematicMetadata metadata) {
             var size = metadata.getEnclosingSize();
             int[] pixels = metadata.getPreviewImagePixelData();
@@ -184,8 +236,7 @@ public final class SchematicPreviewLoader {
             int[] thumbnail = side > 0 && side <= 512 && side * side == pixels.length ? pixels : null;
             return new SchematicInfo(metadata.getName(), metadata.getAuthor(), metadata.getTimeCreated(),
                     metadata.getTimeModified(), metadata.hasBeenModified(), metadata.getRegionCount(),
-                    metadata.getTotalVolume(), metadata.getTotalBlocks(), size.getX(), size.getY(), size.getZ(),
-                    metadata.getSchematicSchema(), thumbnail);
+                    metadata.getTotalVolume(), metadata.getTotalBlocks(), size.getX(), size.getY(), size.getZ(), thumbnail);
         }
     }
 
@@ -200,11 +251,38 @@ public final class SchematicPreviewLoader {
     record FileStamp(FileTime modifiedTime, long size, Object fileKey) {
     }
 
+    // 收到基础信息后结束读取，跳过后续字段
+    private static final class MetadataCollector extends CollectFields {
+        private MetadataCollector() {
+            super(new FieldSelector(CompoundTag.TYPE, "Metadata"));
+        }
+
+        @Override
+        public EntryResult visitEntry(TagType<?> type) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new CancellationException("Schematic metadata load cancelled");
+            }
+            return super.visitEntry(type);
+        }
+
+        @Override
+        public ValueResult visitContainerEnd() {
+            ValueResult result = super.visitContainerEnd();
+            if (this.depth() == 1) {
+                super.visitContainerEnd();
+                return ValueResult.HALT;
+            }
+            return result;
+        }
+    }
+
     private static final class CacheEntry {
         private final FileStamp stamp;
         private final CompletableFuture<SchematicInfo> info = new CompletableFuture<>();
         private final CompletableFuture<SchematicPreviewModel> model = new CompletableFuture<>();
         private FutureTask<Void> worker;
+        private FutureTask<Void> metadataWorker;
+        private SchematicSchema schema;
         private int subscribers;
         private long bytes;
 
